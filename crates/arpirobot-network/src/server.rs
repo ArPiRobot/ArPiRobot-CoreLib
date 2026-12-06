@@ -85,61 +85,143 @@ use log::{warn, error, info, debug};
 
 use crate::protocol::{HandshakeParser, HandshakeGenerator};
 
-/// Server states
-#[derive(Clone, Copy)] 
-enum State {
-    /// No client is currently connected to any TCP port
-    Disconnected, 
-    
-    /// A client is connected to at least one TCP port, but not all TCP ports
-    Connecting,  
-    
-    /// The same client (by IP) is connected to all TCP ports, but handshake has not been completed
-    Connected, 
-    
-    /// The same client (by IP) is connected to all TCP ports and handshake has been completed
-    Handshook,
+/// Errors returned from [`ServerTcpPort::accept_stream`]
+enum AcceptStreamError {
+    IoError(io::Error),
+    AlreadyConnectedError(IpAddr),
 }
 
-/// Tokens to identify what a polled event originates from
-struct Tokens;
-impl Tokens {
-    // Server tokens
-    pub const LISTENER_CTRL: Token = Token(0);
-    pub const LISTENER_CMD: Token = Token(1);
-    pub const LISTENER_NT:  Token = Token(2);
-    pub const LISTENER_LOG: Token = Token(3);
-
-    // Client tokens
-    pub const STREAM_CMD: Token = Token(4);
-    pub const STREAM_NT:  Token = Token(5);
-    pub const STREAM_LOG: Token = Token(6);
+/// Instance of one TCP port on the server
+/// 
+/// Contains both the listener (TCP server) and connected stream (TCP client).
+/// Has various functions to perform actions (usually in response to polled events)
+struct ServerTcpPort {
+    /// TCP server instance
+    listener: TcpListener,
     
-    // Write buffer tokens
-    pub const WBUF_CMD: Token = Token(7);
-    pub const WBUF_NT:  Token = Token(8);
-    pub const WBUF_LOG: Token = Token(9);
+    /// Are events registered for polling the client
+    stream_registered: bool,
+
+    /// The single connected client we care about currently
+    stream: Option<TcpStream>,
+
+    /// Human readable port name
+    name: String,
 }
 
-struct Clients {
-    // TCP Sockets for each client
-    pub cmd: Option<TcpStream>,
-    pub nt: Option<TcpStream>,
-    pub log: Option<TcpStream>,
+impl ServerTcpPort {
+    /// Create the port binding the listener to a specific address
+    pub fn bind_listener(addr: SocketAddr, registry: &Registry, listener_token: Token, name: &str) -> io::Result<Self> {
+        let mut listener = TcpListener::bind(addr)?;
+        registry.register(&mut listener, listener_token, Interest::READABLE)?;
+        return Ok(Self{
+            listener: listener,
+            stream_registered: false,
+            stream: None,
+            name: name.to_string(),
+        });
+    }
+    
+    /// Accept an incomming connection. If not already connected, the client will be stored. If a
+    /// client is already connected, the new client will be dropped
+    /// If a new client is accepted, it's IP address will be returned
+    /// If a second client is accepted and dropped, an error with
+    /// [`AlreadyConnectedError`](AcceptStreamError::AlreadyConnectedError). 
+    /// Other IO errors come from [`TcpListener::accept`]
+    pub fn accept_stream(&mut self) -> Result<IpAddr, AcceptStreamError> {
+        match self.listener.accept() {
+            Ok((s, a)) => {
+                debug!("Accepted connection on {} server", self.name);
+                match &self.stream {
+                    Some(_) => {
+                        // Drop the second client, but tell the caller what IP it tried to connect
+                        // from so the caller can decide if it should do anything else (eg
+                        // disconnect current clients across other ports)
+                        let ret = Err(AcceptStreamError::AlreadyConnectedError(a.ip())); 
+                        drop(s);
+                        return ret;
+                    },
+                    None => {
+                        self.stream = Some(s);
+                        return Ok(a.ip());
+                    }
+                }
+            },
+            Err(e) => {
+                return Err(AcceptStreamError::IoError(e));
+            }
+        }
+    }
+    
+    /// Stop polling for events on the connected stream using the given `registry`. This will
+    /// clear any events previously being polled for without disconnecting the stream
+    pub fn poll_stream_none(&mut self, registry: &Registry) -> io::Result<()> {
+        if self.stream_registered {
+            self.stream_registered = false;
+            let Some(s) = &mut self.stream else {
+                // No client. Register didn't fail. Just is a no-op
+                return Ok(());
+            };
+            return registry.deregister(s);
+        }
+        return Ok(());
+    }
 
-    // IP address for connected clients (remote side)
-    pub ip: Option<IpAddr>,
-}
+    /// Start polling only for readable events on the connected stream
+    pub fn poll_stream_read(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
+        self.stream_registered = true;
+        let Some(s) = &mut self.stream else {
+            // No client. Register didn't fail. Just is a no-op
+            return Ok(());
+        };
+        return registry.register(s, token, Interest::READABLE);
+    }
 
-struct Parsers {
-    handshake: HandshakeParser,
-}
+    /// Start polling for readable and writable events on the connectd stream
+    pub fn poll_stream_readwrite(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
+        self.stream_registered = true;
+        let Some(s) = &mut self.stream else {
+            // No client. Register didn't fail. Just is a no-op
+            return Ok(());
+        };
+        return registry.register(s, token, Interest::READABLE | Interest::WRITABLE);
+    }
+    
+    /// Disconnect the connected client (if any). This function will automatically deregister any
+    /// events being polled if polling was previously setup. The provided `registry` must be the
+    /// registry previously used to register events
+    /// This function will return `Ok(())` unless deregistering event polling fails. Even if this
+    /// function fails to deregister polling, the stream is still dropped.
+    pub fn drop_stream(&mut self, registry: &Registry) -> io::Result<()> {
+        let r = self.poll_stream_none(registry);
+        drop(self.stream.take());
+        debug!("Dropped connection on {} server", self.name);
+        return r;
+    }
+    
+    /// Read from the connected stream
+    pub fn read_from_stream(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.stream {
+            Some(stream) => {
+                return stream.read(buf);
+            },
+            None => {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "No client is connected"));
+            }
+        }
+    }
 
-struct Listeners {
-    // TODO: UDP listener
-    cmd: TcpListener,
-    nt: TcpListener,
-    log: TcpListener,
+    /// Write to the connected stream
+    pub fn write_to_stream(&mut self, data: &[u8]) -> io::Result<usize> {
+        match &mut self.stream {
+            Some(stream) => {
+                return stream.write(data);
+            },
+            None => {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "No client is connected"));
+            }
+        }
+    }
 }
 
 /// Asynchronous write buffer (thread safe) for server. Buffer is FIFO
@@ -236,8 +318,62 @@ impl WBuffer {
     }
 }
 
-// Group the write buffers for the server
+
+/// Server states
+#[derive(Clone, Copy)] 
+enum State {
+    /// No client is currently connected to any TCP port
+    Disconnected, 
+    
+    /// A client is connected to at least one TCP port, but not all TCP ports. The count tracks
+    /// how many clients are connected so far
+    Connecting(usize),
+    
+    /// The same client (by IP) is connected to all TCP ports, but handshake has not been completed
+    Connected, 
+    
+    /// The same client (by IP) is connected to all TCP ports and handshake has been completed
+    Handshook,
+}
+
+
+/// Tokens to identify what a polled event originates from
+struct Tokens;
+impl Tokens {
+    // Server tokens
+    pub const LISTENER_CTRL: Token = Token(0);
+    pub const LISTENER_CMD: Token = Token(1);
+    pub const LISTENER_NT:  Token = Token(2);
+    pub const LISTENER_LOG: Token = Token(3);
+
+    // Client tokens
+    pub const STREAM_CMD: Token = Token(4);
+    pub const STREAM_NT:  Token = Token(5);
+    pub const STREAM_LOG: Token = Token(6);
+    
+    // Write buffer tokens
+    pub const WBUF_CMD: Token = Token(7);
+    pub const WBUF_NT:  Token = Token(8);
+    pub const WBUF_LOG: Token = Token(9);
+}
+
+/// Server ports
+struct Ports { 
+    // TODO: Controller UDP port
+    cmd: ServerTcpPort,
+    nt:  ServerTcpPort,
+    log: ServerTcpPort
+}
+
+/// Parsers for read data on each port
+struct Parsers {
+    handshake: HandshakeParser,
+    // TODO: NT parser
+}
+
+/// Buffers for data waiting to be written to each port
 struct ServerWBuffers {
+    // TODO: Controller buffer
     cmd: WBuffer,
     nt:  WBuffer,
     log: WBuffer,
@@ -247,22 +383,18 @@ struct ServerWBuffers {
 pub struct Server {
     // Server state
     state: State,
-
-    // Client connections
-    client: Clients,
-    
-    // Listener instances
-    listener: Listeners,
-
-    // Polling infrastructure
     poll: Poll,
     events: Events,
+    client_ip: Option<IpAddr>,
+    
+    // Port objects
+    ports: Ports,
 
-    // Message parsers (include buffers) for reading from clients
+    // Data parsers for read data
     parsers: Parsers,
 
-    // Write buffers (ring buffers) for writing to clients
-    wbuffer: ServerWBuffers,
+    // Write buffers
+    wbuffers: ServerWBuffers
 }
 
 impl Server {
@@ -274,44 +406,53 @@ impl Server {
     /// - log_addr:  Address to listen on for log TCP connections
     pub fn bind(ctrl_addr: SocketAddr, cmd_addr: SocketAddr, nt_addr: SocketAddr, log_addr: SocketAddr) -> io::Result<Self> {
         let poll        = Poll::new()?;
+        let port_cmd    = ServerTcpPort::bind_listener(
+            cmd_addr, 
+            poll.registry(), 
+            Tokens::LISTENER_CMD,
+            "command"
+        )?;
+        let port_nt     = ServerTcpPort::bind_listener(
+            nt_addr,
+            poll.registry(),
+            Tokens::LISTENER_NT,
+            "net table"
+        )?;
+        let port_log    = ServerTcpPort::bind_listener(
+            log_addr,
+            poll.registry(),
+            Tokens::LISTENER_LOG,
+            "log"
+        )?;
         let wbuffer_cmd = WBuffer::new(64,   poll.registry(), Tokens::WBUF_CMD)?;
         let wbuffer_nt  = WBuffer::new(1042, poll.registry(), Tokens::WBUF_NT)?;
         let wbuffer_log = WBuffer::new(8192, poll.registry(), Tokens::WBUF_LOG)?;
-        let mut s = Self {
+        return Ok(Self {
             state: State::Disconnected,
-            client: Clients {
-                cmd: None,
-                nt: None,
-                log: None,
-                ip: None,
-            },
-            listener: Listeners { 
-                cmd: TcpListener::bind(cmd_addr)?,
-                nt:  TcpListener::bind(nt_addr)?,
-                log: TcpListener::bind(log_addr)?,
-            },
             poll: poll,
             events: Events::with_capacity(16),
+            client_ip: None,
+            ports: Ports {
+                cmd: port_cmd,
+                nt:  port_nt,
+                log: port_log,
+            },
             parsers: Parsers {
                 handshake: HandshakeParser::new(), 
             },
-            wbuffer: ServerWBuffers {
+            wbuffers: ServerWBuffers {
                 cmd: wbuffer_cmd,
                 nt:  wbuffer_nt,
                 log: wbuffer_log,
             },
-        };
-        s.poll.registry().register(&mut s.listener.cmd, Tokens::LISTENER_CMD, Interest::READABLE)?;
-        s.poll.registry().register(&mut s.listener.nt,  Tokens::LISTENER_NT,  Interest::READABLE)?;
-        s.poll.registry().register(&mut s.listener.log, Tokens::LISTENER_LOG, Interest::READABLE)?;
-        return Ok(s);
+        });
     }
     
     /// Get the IP address of the current client
     /// If a client is not fully connected with a completed handshake, None is returned
     pub fn client_ip(&self) -> Option<IpAddr> {
         match self.state {
-            State::Connected => return self.client.ip,
+            State::Connected => return self.client_ip,
             _ => return None
         }
     }
@@ -352,8 +493,118 @@ impl Server {
     // Event handling
     // =============================================================================================
 
-    /// Process a set of polled events
     fn handle_events(&mut self, events: &Events) -> io::Result<()> {
+        for event in events {
+            let token = event.token();
+            let mut new_state = self.state;
+            match token {
+                Tokens::LISTENER_CMD => {
+                    new_state = Self::handle_incoming_connections(&mut self.ports.cmd, self.state, self.client_ip);
+                }
+                Tokens::LISTENER_NT => {
+                    new_state = Self::handle_incoming_connections(&mut self.ports.nt, self.state, self.client_ip);
+                }
+                Tokens::LISTENER_LOG => {
+                    new_state = Self::handle_incoming_connections(&mut self.ports.log, self.state, self.client_ip);
+                }
+                Tokens::STREAM_CMD => {
+                    // TODO
+                },
+                Tokens::STREAM_NT => {
+                    // TODO
+                },
+                Tokens::STREAM_LOG => {
+                    // TODO
+                },
+                Tokens::WBUF_CMD => {
+                    // TODO
+                }
+                Tokens::WBUF_NT => {
+                    // TODO
+                }
+                Tokens::WBUF_LOG => {
+                    // TODO
+                }
+                _ => error!("Invalid token encountered"),
+            }
+            self.change_state(new_state);
+        }
+        return Ok(());
+    }
+
+    /// Handle incoming connections on a given port and return the state the server should
+    /// transition to. Connections will be handled according to the overall server's current `state`
+    /// and the `client_ip` of any previously established client if given
+    fn handle_incoming_connections(port: &mut ServerTcpPort, state: State, client_ip: Option<IpAddr>) -> State {
+        let mut new_state = state;
+        loop {
+            match port.accept_stream() {
+                Ok(new_ip) => {
+                    // A connection was successfully accepted. This port now has a stream
+                    match state {
+                        State::Disconnected => new_state = State::Connecting(1), 
+                        State::Connecting(client_count) => {
+                            match client_ip {
+                                Some(cip) => {
+                                    if cip == new_ip {
+                                        // If all clients are now connected, change to Connected
+                                        // state. Otherwise increment the counter tracking clients
+                                        let new_count = client_count + 1;
+                                        if new_count == 3 {
+                                            new_state = State::Connected;
+                                        } else {
+                                            new_state = State::Connecting(new_count);
+                                        }
+                                    }else {
+                                        // If the new connection is from a different IP, drop all
+                                        warn!("Multiple clients attempted to connect.");
+                                        new_state = State::Disconnected;
+                                    }
+                                },
+                                None => {
+                                    error!("No client_ip while accepting a subsequent connection on {} port. This is a BUG!", port.name);
+                                    new_state = State::Disconnected;
+                                }
+                            }
+                        }
+                        _ => {
+                            // If we get here in any other state, we somehow ended up in the
+                            // Connected or Handsook states, but didn't already have a stream
+                            // on this port. That should not be possible
+                            error!("Client was lost unexpectedly on {} port. This is a BUG!", port.name);
+                            new_state = State::Disconnected;
+                        }
+                    }
+                },
+                Err(AcceptStreamError::AlreadyConnectedError(_)) => {
+                    // A second client attempted to connect to this port
+                    match state {
+                        State::Disconnected => {
+                            error!("Got a second connection on {} port, but in Disconnected. This is a BUG!", port.name);
+                            new_state = State::Disconnected;
+                        },
+                        State::Connecting(_) => {
+                            warn!("Multiple clients attempted to connect.");
+                            new_state = State::Disconnected;
+                        }
+                        _ => {} // In other states, ignore. We already have a fully connected client
+                    }
+                },
+                Err(AcceptStreamError::IoError(e)) => {
+                    // Error trying to accept the connection
+                    match e.kind() {
+                        io::ErrorKind::WouldBlock => break, // Have handled all incoming connections
+                        io::ErrorKind::Interrupted => {},   // syscall interrupted. Retry
+                        _ => warn!("Failed to accept incoming connection: {}", e),
+                    }
+                }
+            }
+        }
+        return new_state;
+    }
+
+    /// Process a set of polled events
+    /*fn handle_events(&mut self, events: &Events) -> io::Result<()> {
         for event in events {
             let token = event.token();
             match token {
@@ -375,81 +626,8 @@ impl Server {
             }
         }
         return Ok(());
-    }
+    }*/
    
-    /// Handle readable events on TCP listeners (which indicates that a client is trying to
-    /// connect)
-    /// Arguments:
-    /// - token: The token from Tokens struct identifying the server
-    fn handle_incoming_connection(&mut self, token: Token) {
-        loop {
-            // Borrow inside the loop so borrow checker will know the last access per iteration
-            // so it won't prevent calling self.do_ functions to transition states
-            let (listener, stream) = match token {
-                Tokens::LISTENER_CMD => (& self.listener.cmd, &mut self.client.cmd),
-                Tokens::LISTENER_NT  => (& self.listener.nt,  &mut self.client.nt),
-                Tokens::LISTENER_LOG => (& self.listener.log, &mut self.client.log),
-                _ => {
-                    error!("Invalid token encountered");
-                    continue;
-                }
-            };
-            match listener.accept() {
-                Ok((s, a)) => {
-                    match token {
-                        Tokens::LISTENER_CMD => debug!("Accepted connection on command port"),
-                        Tokens::LISTENER_NT  => debug!("Accepted connection on net table port"),
-                        Tokens::LISTENER_LOG => debug!("Accepted connection on log port"),
-                        _ => {}
-                    }
-                    match self.state {
-                        State::Disconnected => {
-                            // Accept first TCP connection to any port unconditionally
-                            *stream = Some(s);
-                            self.client.ip = Some(a.ip());
-                            self.do_connecting();
-                        },
-                        State::Connecting => {
-                            // Accept subsequent connections only if from the same ip as the first
-                            if Some(a.ip()) == self.client.ip && stream.is_none() {
-                                *stream = Some(s);
-                                if self.client.cmd.is_some() && 
-                                        self.client.nt.is_some() && 
-                                        self.client.log.is_some() {
-                                    self.do_connected();
-                                }
-                            } else {
-                                // Got a mix of client ips. Drop all connections
-                                // NOTE: This could maybe result in a denial of service attack
-                                //       where a malicious client spams connection attempts in an
-                                //       effort to prevent all three of a legitimate client's from
-                                //       succeeding. Given current use cases, this is not considered
-                                //       an issue in practice as robots will run their own networks
-                                //       and it can be reasonably expected that malicious clients
-                                //       will not exist on said network
-                                warn!("Multiple clients attempted to connect. Disconnecting both");
-                                drop(s);
-                                self.do_disconnect();
-                            }
-                        }
-                        _ => {
-                            // New clients will not be accepted
-                            warn!("A second client attempted to connect. Disconnecting it.");
-                            drop(s);
-                        }
-                    }
-                },
-                Err(e) => {
-                    match e.kind() {
-                        io::ErrorKind::WouldBlock => break, // Have handled all incoming connections
-                        io::ErrorKind::Interrupted => {},   // syscall interrupted. Retry
-                        _ => warn!("Failed to accept incoming connection: {}", e),
-                    }
-                }
-            }
-        }
-    }
-    
     /// Handle a TCP stream which has bytes to read
     fn handle_stream_readable(&mut self, token: Token) {
         let mut chunk = [0u8; 1024];
@@ -548,6 +726,8 @@ impl Server {
 
     /// Handle bytes read from the command port
     fn handle_cmd_bytes(&mut self, data: &[u8]) {
+        // NOTE: for loop is **outside** the state check since the handshake could complete
+        //       in the middle of `data`'s bytes, changing server state
         for b in data {
             match self.state {
                 State::Connected => self.handle_cmd_byte_handshake(b),
@@ -563,7 +743,7 @@ impl Server {
     }
 
     /// Handle bytes read from the log port
-    fn handle_log_bytes(&mut self, data: &[u8]) {
+    fn handle_log_bytes(&mut self, _: &[u8]) {
         // The client (DS) should never send data to the server (robot) on the log port
         // Log message are only sent from robot (server) to client (DS)
         warn!("Data received on log port, client is misbehaving!");
