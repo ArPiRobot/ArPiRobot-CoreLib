@@ -47,7 +47,9 @@
 //! It **is** valid to have a handshake message that contains no versions before [`PROTOCOL_INVALID`].
 //! Such a message indicates that no versions are supported (client) or selected (server).
 //! 
-//! Handshaking occurs only on the command port.
+//! Handshaking occurs only on the command port. Any data received by the server on the command port
+//! prior to the server responding to the handshake will be treated as part of handshaking or
+//! discarded. The client must not send actual commands until it receives the handshake response.
 //!
 //!
 //! # Message Framing

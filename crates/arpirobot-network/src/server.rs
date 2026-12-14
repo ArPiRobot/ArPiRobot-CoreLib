@@ -499,9 +499,11 @@ impl Server {
     fn handle_events(&mut self, events: &Events) -> io::Result<()> {
         for event in events {
             let token = event.token();
+            let mut data: [u8; 1024];
+            let mut new_state: Option<State>;
+            let mut call_again: bool;
+            let mut count: usize;
             loop{
-                let mut new_state: Option<State>;
-                let mut call_again: bool;
                 match token {
                     Tokens::LISTENER_CMD => {
                         (new_state, call_again) = Self::accept_one(&mut self.ports.cmd, self.state, self.client_ip);
@@ -513,22 +515,40 @@ impl Server {
                         (new_state, call_again) = Self::accept_one(&mut self.ports.log, self.state, self.client_ip);
                     }
                     Tokens::STREAM_CMD => {
-                        // TODO
+                        if event.is_readable() {
+                            (count, new_state, call_again) = Self::read_client(&mut data, &mut self.ports.cmd);
+                            if count > 0{
+                                self.handle_cmd_bytes(&data[0..count]);
+                            }
+                        } else if event.is_writable() { 
+                            // TODO: Implement writing (handshake response)
+                        }
                     },
                     Tokens::STREAM_NT => {
-                        // TODO
+                        if event.is_readable() {
+                            (count, new_state, call_again) = Self::read_client(&mut data, &mut self.ports.nt);
+                            if count > 0{
+                                self.handle_nt_bytes(&data[0..count]);
+                            }
+                        } else if event.is_writable() { 
+                            // TODO: Implement writing
+                        }
                     },
                     Tokens::STREAM_LOG => {
-                        // TODO
+                        if event.is_readable() {
+                            error!("BUG: Readable event on log client");
+                        } else if event.is_writable() { 
+                            // TODO: Implement writing
+                        }
                     },
                     Tokens::WBUF_CMD => {
-                        // TODO
+                        // TODO: Implement writing (handshake response)
                     }
                     Tokens::WBUF_NT => {
-                        // TODO
+                        // TODO: Implement writing
                     }
                     Tokens::WBUF_LOG => {
-                        // TODO
+                        // TODO: Implement writing
                     }
                     _ => error!("Invalid token encountered"),
                 }
@@ -536,6 +556,8 @@ impl Server {
                     self.change_state(ns);
                 }
                 if !call_again {
+                    // mio requires that an event be fully drained (until would block) or it will
+                    // not be fired again (necessarily, implementation dependent)
                     break;
                 }
             }
@@ -609,13 +631,17 @@ impl Server {
         return (new_state, call_again);
     }
   
-    fn read_client(port: &mut ServerTcpPort, state: State) -> (Option<State>, bool) {
+    /// Read a chunk of data from the given `port` into the given `buffer`. This function may read
+    /// up to as many bytes as the given buffer's size. The actual number of bytes read will be
+    /// returned along with a new state (if transition is required now) and a bool indicating if
+    /// this function should be called again to fully drain readable bytes
+    fn read_client(buf: &mut[u8], port: &mut ServerTcpPort) -> (usize, Option<State>, bool) {
         let mut new_state: Option<State> = None;
         let mut call_again = true;
+        let mut count: usize = 0;
 
-        // Read a chunk of data (up to 1024 bytes per call) from the client
-        let mut chunk = [0u8; 1024];
-        match port.read_from_stream(&mut chunk) {
+        // Read a chunk of data from the client
+        match port.read_from_stream(buf) {
             Ok(0) => {
                 // Remote side closed cleanly (EOF)
                 info!("Client closed {} port. Disconnecting.", port.name);
@@ -623,16 +649,7 @@ impl Server {
             },
             Ok(n) => {
                 debug!("Read {} bytes on {} port", n, port.name);
-                // TODO: Do something with the read data. This is kinda tricky because the hander
-                // may actually need to cause a server state change mid handling this chunk without
-                // loosing the rest of the chunk
-                // This would only occur with the command port of the client doesn't wait for
-                // handshake response before sending data. Maybe the protocol should just indicate
-                // that until the server sends the handshake response, any data received is treated
-                // as handshake data and may be discarded?
-                // TODO: There's also the problem of the handlers needing other info from the server
-                // struct that isn't really practical to pass in here. Maybe we need to just return
-                // the chunk of data and make the event loop deal with it?
+                count = 0;
             },
             Err(e) => {
                 match e.kind() {
@@ -647,31 +664,7 @@ impl Server {
             }
         }
 
-        return (new_state, call_again);
-    }
-
-    /// Handle a TCP stream which has bytes to read
-    fn handle_stream_readable(&mut self, token: Token) {
-        let mut chunk = [0u8; 1024];
-        loop {
-            // Borrow inside the loop so borrow checker can understand where the borrow ends each
-            // iteration so the do_ functions can be called
-            let (opt_stream, handler) : (&mut Option<TcpStream>, ) = match token {
-                Tokens::LISTENER_CMD => (&mut self.client.cmd, Self::handle_cmd_bytes),
-                Tokens::LISTENER_NT  => (&mut self.client.nt,  Self::handle_nt_bytes),
-                Tokens::LISTENER_LOG => (&mut self.client.log, Self::handle_log_bytes),
-                _ => {
-                    error!("Invalid token encountered");
-                    continue;
-                }
-            };
-            let Some(client) = opt_stream else {
-                warn!("Tried to read command client, but it is not connected");
-                return;
-            };
-            match client.read(&mut chunk) {
-            }
-        }
+        return (count, new_state, call_again);
     }
 
     // =============================================================================================
