@@ -111,6 +111,36 @@
 use cobs::{CobsDecoderOwned, CobsEncoder};
 
 
+/// Errors that can occur while parsing messages
+pub enum ParseError {
+    MessageTooLongError,
+    MessageIntegrityError
+}
+
+
+/// Any type of message object
+pub enum Message {
+    // HANDSHAKE MESSAGE TYPE MUST NEVER CHANGE
+    Handshake(Vec<u32>),
+    
+    // No message is available
+    NoMessage,
+
+    // Other message types can change (but protocol version must increment)
+    Command(Command),
+    // TODO: Net table, log, and controller messages
+}
+
+/// Shared behavior for parsers
+pub trait Parser {
+    // NOTE: All parsers return Message insted if typing the trait to allow
+    // things using the trait to "transparently" swap out parsers at runtime
+    // This is really only usefulf or the command port where a handshake parser would be swapped out
+    // for a command parser (and swapped back later)
+    fn parse(&mut self, b: &u8) -> Result<Message, ParseError>;
+    fn reset(&mut self);
+}
+
 
 // =================================================================================================
 // # Handshaking
@@ -148,7 +178,7 @@ pub struct HandshakeParser {
     /// Tracks how many bytes are in `buf`
     count: usize,
 
-    /// Holds versions sent so far
+    /// Holds versions read so far
     versions: Vec<u32>
 }
 
@@ -164,7 +194,9 @@ impl HandshakeParser {
             versions: Vec::with_capacity(1),
          };
     }
+}
 
+impl Parser for HandshakeParser {
     /// Parses a byte as part of a handshake
     /// Parameters:
     ///     b: The received byte
@@ -172,23 +204,23 @@ impl HandshakeParser {
     ///     A vector of supported versions when the handshake message is fully received
     ///     None until a full handshake message has been parsed
     ///     NOTE: Once this returns a vector, the caller must call reset() before reuse
-    pub fn parse(&mut self, b: &u8) -> Option<&Vec<u32>> {
+    fn parse(&mut self, b: &u8) -> Result<Message, ParseError> {
         self.buf[self.count] = *b;
         self.count += 1;
         if self.count == 4 {
             let v = u32::from_le_bytes(self.buf);
             if v == PROTOCOL_INVALID {
-                return Some(&self.versions); 
+                return Ok(Message::Handshake(self.versions.clone())); 
             } else {
                 self.versions.push(v); 
             }
             self.count = 0;
         }
-        return None;
+        return Ok(Message::NoMessage);
     }
     
     /// Reset the parser to parse a fresh handshake
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.count = 0;
         self.versions.clear();
     }
@@ -313,12 +345,6 @@ fn ccitt_false(data: &[u8]) -> u16 {
     return crc;
 }
 
-/// Errors that can occur while parsing message frames
-pub enum FrameParseError {
-    MessageTooLongError,
-    MessageIntegrityError
-}
-
 /// Parse data received as a possible message frame and decode the messages
 /// Parameters:
 ///     dec: The COBS decoder instance being used by this parser
@@ -327,27 +353,27 @@ pub enum FrameParseError {
 ///     true if a complete and valid (passing CRC check) message is available in the decoder's
 ///     buffer.
 ///     false otherwise
-fn parse_frame_byte(dec: &mut CobsDecoderOwned, b: u8) -> Result<bool, FrameParseError> {
+fn parse_frame_byte(dec: &mut CobsDecoderOwned, b: &u8) -> Result<bool, ParseError> {
     // TODO: Handle message frame too long
     // xor would be required if FRAME_DELIM were not 0x00. Implement to support that.
     // The compiler will optimize this away if FRAME_DELIM is a constant 0x00
     match dec.feed(b ^ FRAME_DELIM) {
         Ok(None) => return Ok(false), // Not a complete message
         Err(cobs::DecodeError::EmptyFrame) => return Ok(false), // Ignore empty messages
-        Err(cobs::DecodeError::InvalidFrame{..}) => return Err(FrameParseError::MessageIntegrityError),
-        Err(cobs::DecodeError::TargetBufTooSmall) => return Err(FrameParseError::MessageTooLongError),
+        Err(cobs::DecodeError::InvalidFrame{..}) => return Err(ParseError::MessageIntegrityError),
+        Err(cobs::DecodeError::TargetBufTooSmall) => return Err(ParseError::MessageTooLongError),
         Ok(Some(n)) => {
             // Got a frame of size n bytes
             if n < CRC_LEN {
                 // Not enough bytes for a CRC
-                return Err(FrameParseError::MessageIntegrityError);
+                return Err(ParseError::MessageIntegrityError);
             }
             let data = dec.dest();
             let crc_recv: u16 = u16::from_le_bytes([data[n-2], data[n-1]]);
             let crc_calc = ccitt_false(&data[0..n-2]);
             if crc_calc != crc_recv {
                 // CRC check failed
-                return Err(FrameParseError::MessageIntegrityError);
+                return Err(ParseError::MessageIntegrityError);
             }
             return Ok(true);
         },
@@ -446,34 +472,35 @@ impl CommandParser {
             dec: CobsDecoderOwned::new(MAX_MSG_LEN + 2), // 2 byte CRC
         };
     }
-    pub fn parse(&mut self, b: u8) -> Result<Option<Command>, FrameParseError> {
+}
+
+impl Parser for CommandParser {
+    fn parse(&mut self, b: &u8) -> Result<Message, ParseError> {
         match parse_frame_byte(&mut self.dec, b) {
             Ok(true) => {
                 // The decoder contains a decoded message (w/ valid crc)
                 let msg = &self.dec.dest()[1..];
                 // TODO: Deserialize the message into a Command
                 self.dec.reset();
-                // TODO: Return the command
-                return Ok(None);
+                // TODO: Return the command instead of NoMessage here
+                return Ok(Message::NoMessage);
             },
             Ok(false) => {
                 // No error yet, but no message is fully received either
-                return Ok(None);
+                return Ok(Message::NoMessage);
             },
             Err(e) => return Err(e),
         }
+    }
+    
+    fn reset(&mut self) {
+        self.dec.reset();
     }
 }
 
 pub struct ComandGenerator {
     // TODO: pub fn create_message(cmd: Command)
 }
-
-
-
-
-
-
 
 
 
