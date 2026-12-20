@@ -1,9 +1,14 @@
-
-use std::{io, net::{IpAddr, SocketAddr}};
+use crate::protocol::{CommandParser, HandshakeParser, Message, NetTableParser, ParseError, Parser};
+use log::{debug, error, info, warn};
+use mio::{
+    Interest, Registry, Token,
+    net::{TcpListener, TcpStream},
+};
 use std::io::Read;
-use log::{warn, error, info, debug};
-use mio::{Interest, Registry, Token, net::{TcpListener, TcpStream}};
-use crate::protocol::{CommandParser, HandshakeParser, Message, ParseError, Parser};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+};
 
 // =================================================================================================
 // Port reader for TCP and UDP
@@ -11,9 +16,9 @@ use crate::protocol::{CommandParser, HandshakeParser, Message, ParseError, Parse
 
 struct PortReader {
     port_name: &'static str,
-    data: [u8; 1024],   
-    start: usize,       // inclusive
-    end: usize          // exclusive
+    data: [u8; 1024],
+    start: usize, // inclusive
+    end: usize,   // exclusive
 }
 impl PortReader {
     fn new(port_name: &'static str) -> Self {
@@ -27,7 +32,7 @@ impl PortReader {
     fn read(&mut self, source: &mut impl Read, parser: &mut impl Parser) -> io::Result<Message> {
         // Read until there is no more data (requirement for mio event polling to work) or we get
         // a message (in which case the caller is responsible for calling until there is not more
-        // data to be read (Message::NoMessage)
+        // data to be read ([`Message::NoMessage`])
         loop {
             if self.start != self.end {
                 // Chunk is empty (nothing left from a previous read). Read more data now
@@ -38,16 +43,19 @@ impl PortReader {
                         if n == 0 {
                             // Got an EoF from the client (clean disconnect)
                             info!("Client disconnected from {} port", self.port_name);
-                            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Client disconnected"));
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "Client disconnected",
+                            ));
                         }
-                    },
+                    }
                     Err(e) => {
                         match e.kind() {
                             // No more data to read
                             io::ErrorKind::WouldBlock => return Ok(Message::NoMessage),
 
                             // Syscall interrupted, call again
-                            io::ErrorKind::Interrupted => {},
+                            io::ErrorKind::Interrupted => {}
 
                             // Other errors indicate client closed without EOF
                             _ => {
@@ -61,16 +69,16 @@ impl PortReader {
                     }
                 }
             } else {
-                // Chunk still has data in it. Handle from where it was left off previously
+                // Chunk (still) has data in it. Handle from where it was left off previously
                 while self.start < self.end {
                     let m = parser.parse(&self.data[self.start]);
                     self.start += 1;
                     match m {
-                        Ok(Message::NoMessage) => { },  // No message yet. Keep parsing
-                        Ok(m) => return Ok(m),          // Got a message
+                        Ok(Message::NoMessage) => {} // No message yet. Keep parsing
+                        Ok(m) => return Ok(m),       // Got a message
                         Err(ParseError::MessageTooLongError) => {
                             warn!("{} client sent a message that was too long", self.port_name);
-                        },
+                        }
                         Err(ParseError::MessageIntegrityError) => {
                             debug!("Received corrupted message on {} port", self.port_name);
                         }
@@ -83,44 +91,123 @@ impl PortReader {
 
 // =================================================================================================
 
-
-
 // =================================================================================================
 // Internal (shared) TCP port functionality
 // =================================================================================================
 
 struct TcpPortInternal {
-    listener: TcpListener,              // TCP server
-    stream: Option<TcpStream>,          // Single connected client
-    stream_registered: bool,            // True if polling the client for events
-    name: &'static str,                 // Human readable port name
-    reader: PortReader,                 // Port reader and state
+    listener: TcpListener,     // TCP server
+    stream: Option<TcpStream>, // Single connected client
+    stream_registered: bool,   // True if polling the client for events
+    name: &'static str,        // Human readable port name
+    reader: PortReader,        // Port reader and state
+    client_token: Token,       // Token for polling connected client
 }
 impl TcpPortInternal {
-    fn bind(name: &'static str, address: SocketAddr, registry: &Registry, listener_token: Token) -> io::Result<Self>{
+    fn bind(
+        name: &'static str,
+        address: SocketAddr,
+        registry: &Registry,
+        listener_token: Token,
+        client_token: Token,
+    ) -> io::Result<Self> {
         let mut listener = TcpListener::bind(address)?;
         registry.register(&mut listener, listener_token, Interest::READABLE)?;
-        return Ok( Self {
+        return Ok(Self {
             listener: listener,
             stream: None,
             stream_registered: false,
             name: name,
             reader: PortReader::new(name),
+            client_token: client_token,
         });
     }
     fn read(&mut self, parser: &mut impl Parser) -> io::Result<Message> {
         if let Some(s) = &mut self.stream {
             return self.reader.read(s, parser);
         }
-        return Err(io::Error::new(io::ErrorKind::NotConnected, "No client is connected"));
+        error!(
+            "Attempted to read from {} port, but no client was connected",
+            self.name
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "No client is connected",
+        ));
     }
-    // TODO: accept, drop, stream polling?
+    fn accept_client(&mut self) -> io::Result<(Option<IpAddr>, Vec<IpAddr>)> {
+        let mut accepted_ip = None;
+        let mut rejected_ips = Vec::new();
+        // Accept until we get WouldBlock error otherwise the mio event may not fire again
+        loop {
+            match self.listener.accept() {
+                Ok((s, a)) => {
+                    if self.stream.is_none() {
+                        self.stream = Some(s);
+                        accepted_ip = Some(a.ip());
+                    } else {
+                        warn!("Got multiple connections on {} port", self.name);
+                        rejected_ips.push(a.ip());
+                        drop(s);
+                    }
+                }
+                Err(e) => {
+                    match e.kind() {
+                        io::ErrorKind::WouldBlock => break, // No more connections to accept
+
+                        // Syscall interrupted, call again
+                        io::ErrorKind::Interrupted => {}
+
+                        // Other errors indicate client closed without EOF
+                        _ => {
+                            warn!("Failed to accept client on {} port", self.name);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        return Ok((accepted_ip, rejected_ips));
+    }
+    fn drop_client(&mut self, registry: Option<&Registry>) {
+        if let Some(s) = &mut self.stream
+            && let Some(r) = registry
+            && self.stream_registered
+        {
+            r.deregister(s);
+            self.stream_registered = false;
+        } else if self.stream.is_some() && self.stream_registered {
+            // This is indicative of a server bug, but still drop the client connection
+            error!(
+                "BUG: Client on {} port disconnected without proper deregistration. Event loop will be broken now!",
+                self.name
+            );
+        }
+        self.stream = None; // Will drop the old stream if it was not none
+    }
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) {
+        let Some(s) = &mut self.stream else {
+            return;
+        };
+        if let Some(i) = interest {
+            // Trying to either register for the first time, or change interest if already polling
+            self.stream_registered = true;
+            registry.register(s, self.client_token, i);
+        } else if self.stream_registered {
+            // Trying to deregister
+            self.stream_registered = false;
+            registry.deregister(s);
+        }
+    }
 }
 
 // =================================================================================================
 
+// =================================================================================================
+// Traits to be implemented by specific ports
+// =================================================================================================
 
-/// Shared functionality for TCP and UDP ports used by the server
+/// Public facing functions both TCP and UDP ports must provide
 pub trait ServerPort {
     /// Read from this port until a message is found or until there is no more data to read
     fn read(&mut self) -> io::Result<Message>;
@@ -137,14 +224,37 @@ pub trait ServerTcpPort: ServerPort {
 
     /// Bind the listener to the given `address` and configure polling for listener readable events
     /// on the given `registry` using the `listener_token`. The provided `name` is a human readable
-    /// name that will be used in logs generated by this port
-    fn bind(name: &'static str, address: SocketAddr, registry: &Registry, listener_token: Token)-> io::Result<Self::SelfType>;
+    /// name that will be used in logs generated by this port. The provided `client_token` will be
+    /// stored for use later when the [`poll_client`] function is called
+    fn bind(
+        name: &'static str,
+        address: SocketAddr,
+        registry: &Registry,
+        listener_token: Token,
+        client_token: Token,
+    ) -> io::Result<Self::SelfType>;
 
-    // TODO: accept, drop, stream polling?
+    /// Accept incoming client connections. If this port does not yet have a client, the connection
+    /// will be accepted and stored. Subsequent connections will be rejected and dropped. This
+    /// function will return the IP address of the accepted connection (if one) and a vector of the
+    /// IPs of rejected connections (if any)
+    fn accept_client(&mut self) -> io::Result<(Option<IpAddr>, Vec<IpAddr>)>;
+
+    /// Drop a connected client if any. If the client previously had events registered for polling,
+    /// it is required to pass the same `registry` here so it can be properly deregistered before
+    /// the connection is dropped
+    fn drop_client(&mut self, registry: Option<&Registry>);
+
+    /// Start/stop polling for events on the connected client. Events will be registered on the
+    /// given `registry` using the stored token from the [`bind`] function
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>);
 }
 
 // TODO: Trait for UDP server port functionality
 
+// =================================================================================================
+
+// TODO: Controller port
 
 // =================================================================================================
 // Command Port
@@ -158,14 +268,28 @@ pub struct CommandPort {
 }
 impl ServerTcpPort for CommandPort {
     type SelfType = Self;
-
-    fn bind(name: &'static str, address: SocketAddr, registry: &Registry, listener_token: Token)-> io::Result<Self::SelfType> {
+    fn bind(
+        name: &'static str,
+        address: SocketAddr,
+        registry: &Registry,
+        listener_token: Token,
+        client_token: Token,
+    ) -> io::Result<Self::SelfType> {
         return Ok(Self {
-            tcp: TcpPortInternal::bind(name, address, registry, listener_token)?,
+            tcp: TcpPortInternal::bind(name, address, registry, listener_token, client_token)?,
             cmd_parser: CommandParser::new(),
             handshake_parser: HandshakeParser::new(),
             handshake_done: false,
         });
+    }
+    fn accept_client(&mut self) -> io::Result<(Option<IpAddr>, Vec<IpAddr>)> {
+        return self.tcp.accept_client();
+    }
+    fn drop_client(&mut self, registry: Option<&Registry>) {
+        return self.tcp.drop_client(registry);
+    }
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) {
+        return self.tcp.poll_client(registry, interest);
     }
 }
 impl ServerPort for CommandPort {
@@ -173,10 +297,9 @@ impl ServerPort for CommandPort {
         if self.handshake_done {
             return self.tcp.read(&mut self.cmd_parser);
         } else {
-            return self.tcp.read(&mut self.handshake_parser); 
+            return self.tcp.read(&mut self.handshake_parser);
         }
     }
-
     fn name(&self) -> &str {
         return self.tcp.name;
     }
@@ -184,135 +307,89 @@ impl ServerPort for CommandPort {
 
 // =================================================================================================
 
-/*
- *
- *
-/// Errors returned from [`ServerTcpPort::accept_stream`]
-pub enum AcceptStreamError {
-    IoError(io::Error),
-    AlreadyConnectedError(IpAddr),
+// =================================================================================================
+// Net Table Port
+// =================================================================================================
+
+pub struct NetTablePort {
+    tcp: TcpPortInternal,
+    nt_parser: NetTableParser,
 }
-
-
-/// Instance of one TCP port for the server
-pub struct ServerTcpPort {
-    listener: TcpListener,              // TCP server
-    stream: Option<TcpStream>,          // Single connected client
-    stream_registered: bool,            // True if polling the client for events
-    name: &'static str,                 // Human readable port name
-    chunk: Chunk,                       // Holds data being read
+impl ServerTcpPort for NetTablePort {
+    type SelfType = Self;
+    fn bind(
+        name: &'static str,
+        address: SocketAddr,
+        registry: &Registry,
+        listener_token: Token,
+        client_token: Token,
+    ) -> io::Result<Self::SelfType> {
+        return Ok(Self {
+            tcp: TcpPortInternal::bind(name, address, registry, listener_token, client_token)?,
+            nt_parser: NetTableParser::new(),
+        });
+    }
+    fn accept_client(&mut self) -> io::Result<(Option<IpAddr>, Vec<IpAddr>)> {
+        return self.tcp.accept_client();
+    }
+    fn drop_client(&mut self, registry: Option<&Registry>) {
+        return self.tcp.drop_client(registry);
+    }
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) {
+        return self.tcp.poll_client(registry, interest);
+    }
 }
-
-    /// Create the port binding the listener to a specific address
-    pub fn bind_listener(addr: SocketAddr, registry: &Registry, listener_token: Token) -> io::Result<Self> {
+impl ServerPort for NetTablePort {
+    fn read(&mut self) -> io::Result<Message> {
+        return self.tcp.read(&mut self.nt_parser);
     }
-    
-    /// Accept an incoming connection. If not already connected, the client will be stored. If a
-    /// client is already connected, the new client will be dropped
-    /// If a new client is accepted, it's IP address will be returned
-    /// If a second client is accepted and dropped, an error with
-    /// [`AlreadyConnectedError`](AcceptStreamError::AlreadyConnectedError). 
-    /// Other IO errors come from [`TcpListener::accept`]
-    pub fn accept_stream(&mut self) -> Result<IpAddr, AcceptStreamError> {
-        match self.listener.accept() {
-            Ok((s, a)) => {
-                debug!("Accepted connection on {} server", self.name);
-                match &self.stream {
-                    Some(_) => {
-                        // Drop the second client, but tell the caller what IP it tried to connect
-                        // from so the caller can decide if it should do anything else (eg
-                        // disconnect current clients across other ports)
-                        let ret = Err(AcceptStreamError::AlreadyConnectedError(a.ip())); 
-                        drop(s);
-                        return ret;
-                    },
-                    None => {
-                        self.stream = Some(s);
-                        return Ok(a.ip());
-                    }
-                }
-            },
-            Err(e) => {
-                return Err(AcceptStreamError::IoError(e));
-            }
-        }
-    }
-    
-    /// Stop polling for events on the connected stream using the given `registry`. This will
-    /// clear any events previously being polled for without disconnecting the stream
-    pub fn poll_stream_none(&mut self, registry: &Registry) -> io::Result<()> {
-        if self.stream_registered {
-            self.stream_registered = false;
-            let Some(s) = &mut self.stream else {
-                // No client. Register didn't fail. Just is a no-op
-                return Ok(());
-            };
-            return registry.deregister(s);
-        }
-        return Ok(());
-    }
-
-    /// Start polling only for readable events on the connected stream
-    pub fn poll_stream_read(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
-        self.stream_registered = true;
-        let Some(s) = &mut self.stream else {
-            // No client. Register didn't fail. Just is a no-op
-            return Ok(());
-        };
-        return registry.register(s, token, Interest::READABLE);
-    }
-
-    /// Start polling for readable and writable events on the connectd stream
-    pub fn poll_stream_readwrite(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
-        self.stream_registered = true;
-        let Some(s) = &mut self.stream else {
-            // No client. Register didn't fail. Just is a no-op
-            return Ok(());
-        };
-        return registry.register(s, token, Interest::READABLE | Interest::WRITABLE);
-    }
-    
-    /// Disconnect the connected client (if any). This function will automatically deregister any
-    /// events being polled if polling was previously setup. The provided `registry` must be the
-    /// registry previously used to register events
-    /// This function will return `Ok(())` unless deregistering event polling fails. Even if this
-    /// function fails to deregister polling, the stream is still dropped.
-    pub fn drop_stream(&mut self, registry: Option<&Registry>) -> io::Result<()> {
-        let mut res: io::Result<()> = Ok(());
-        if let Some(reg) = registry {
-            res = self.poll_stream_none(reg);
-        }
-        drop(self.stream.take());
-        debug!("Dropped connection on {} server", self.name);
-        return res;
-    }
-    
-    /// Read from the connected stream parsing messages
-    pub fn read_from_stream(&mut self, buf: &mut [u8]) -> io::Result<Message> {
-        let Some(stream) = self.stream else {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "No client is connected"));
-        };
-        loop{
-            match stream.read(self.chunk) {
-            
-            }
-        }
-    }
-
-    /// Write to the connected stream
-    pub fn write_to_stream(&mut self, data: &[u8]) -> io::Result<usize> {
-        match &mut self.stream {
-            Some(stream) => {
-                return stream.write(data);
-            },
-            None => {
-                return Err(io::Error::new(io::ErrorKind::NotConnected, "No client is connected"));
-            }
-        }
+    fn name(&self) -> &str {
+        return self.tcp.name;
     }
 }
 
-*/
+// =================================================================================================
+
+// =================================================================================================
+// Log Port
+// =================================================================================================
+
+pub struct LogPort {
+    tcp: TcpPortInternal,
+    log_parser: NetTableParser,
+}
+impl ServerTcpPort for LogPort {
+    type SelfType = Self;
+    fn bind(
+        name: &'static str,
+        address: SocketAddr,
+        registry: &Registry,
+        listener_token: Token,
+        client_token: Token,
+    ) -> io::Result<Self::SelfType> {
+        return Ok(Self {
+            tcp: TcpPortInternal::bind(name, address, registry, listener_token, client_token)?,
+            log_parser: NetTableParser::new(),
+        });
+    }
+    fn accept_client(&mut self) -> io::Result<(Option<IpAddr>, Vec<IpAddr>)> {
+        return self.tcp.accept_client();
+    }
+    fn drop_client(&mut self, registry: Option<&Registry>) {
+        return self.tcp.drop_client(registry);
+    }
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) {
+        return self.tcp.poll_client(registry, interest);
+    }
+}
+impl ServerPort for LogPort {
+    fn read(&mut self) -> io::Result<Message> {
+        return self.tcp.read(&mut self.log_parser);
+    }
+    fn name(&self) -> &str {
+        return self.tcp.name;
+    }
+}
 
 // =================================================================================================
 
