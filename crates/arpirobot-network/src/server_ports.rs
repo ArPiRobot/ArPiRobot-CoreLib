@@ -82,6 +82,9 @@ impl PortReader {
                         Err(ParseError::MessageIntegrityError) => {
                             debug!("Received corrupted message on {} port", self.port_name);
                         }
+                        Err(ParseError::MessageInvalidError) => {
+                            debug!("Failed to deserialize message on {} port", self.port_name);
+                        }
                     }
                 }
             }
@@ -185,18 +188,23 @@ impl TcpPortInternal {
         }
         self.stream = None; // Will drop the old stream if it was not none
     }
-    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) {
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()> {
         let Some(s) = &mut self.stream else {
-            return;
+            return Ok(());
         };
         if let Some(i) = interest {
             // Trying to either register for the first time, or change interest if already polling
             self.stream_registered = true;
-            registry.register(s, self.client_token, i);
+            return registry.register(s, self.client_token, i);
         } else if self.stream_registered {
             // Trying to deregister
             self.stream_registered = false;
             registry.deregister(s);
+            return Ok(());
+        } else {
+            // Calling deregister if not previously registered is undefined behavior so just
+            // silently succeed in deregistration
+            return Ok(());
         }
     }
 }
@@ -214,6 +222,9 @@ pub trait ServerPort {
 
     /// Human readable name for this port
     fn name(&self) -> &str;
+
+    /// Reset reading state
+    fn reset_read_state(&mut self);
 
     // TODO: Write
 }
@@ -247,7 +258,7 @@ pub trait ServerTcpPort: ServerPort {
 
     /// Start/stop polling for events on the connected client. Events will be registered on the
     /// given `registry` using the stored token from the [`bind`] function
-    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>);
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()>;
 }
 
 // TODO: Trait for UDP server port functionality
@@ -286,9 +297,10 @@ impl ServerTcpPort for CommandPort {
         return self.tcp.accept_client();
     }
     fn drop_client(&mut self, registry: Option<&Registry>) {
+        self.reset_read_state();
         return self.tcp.drop_client(registry);
     }
-    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) {
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()> {
         return self.tcp.poll_client(registry, interest);
     }
 }
@@ -302,6 +314,16 @@ impl ServerPort for CommandPort {
     }
     fn name(&self) -> &str {
         return self.tcp.name;
+    }
+    fn reset_read_state(&mut self) {
+        self.handshake_parser.reset();
+        self.cmd_parser.reset();
+        self.handshake_done = false;
+    }
+}
+impl CommandPort {
+    fn set_handshake_done(&mut self) {
+        self.handshake_done = true;
     }
 }
 
@@ -333,9 +355,10 @@ impl ServerTcpPort for NetTablePort {
         return self.tcp.accept_client();
     }
     fn drop_client(&mut self, registry: Option<&Registry>) {
+        self.nt_parser.reset();
         return self.tcp.drop_client(registry);
     }
-    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) {
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()> {
         return self.tcp.poll_client(registry, interest);
     }
 }
@@ -345,6 +368,9 @@ impl ServerPort for NetTablePort {
     }
     fn name(&self) -> &str {
         return self.tcp.name;
+    }
+    fn reset_read_state(&mut self) {
+        self.nt_parser.reset();
     }
 }
 
@@ -376,9 +402,10 @@ impl ServerTcpPort for LogPort {
         return self.tcp.accept_client();
     }
     fn drop_client(&mut self, registry: Option<&Registry>) {
+        self.log_parser.reset();
         return self.tcp.drop_client(registry);
     }
-    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) {
+    fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()> {
         return self.tcp.poll_client(registry, interest);
     }
 }
@@ -388,6 +415,9 @@ impl ServerPort for LogPort {
     }
     fn name(&self) -> &str {
         return self.tcp.name;
+    }
+    fn reset_read_state(&mut self) {
+        self.log_parser.reset();
     }
 }
 

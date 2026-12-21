@@ -69,21 +69,16 @@
 //!       that port
 //!     - Data queued to be written to each client will be written
 
-
-
-
-
-use mio::net::{TcpListener, TcpStream};
+use crate::protocol::{Message, PROTOCOL_INVALID, PROTOCOL_VERSION};
+use crate::server_ports::{CommandPort, LogPort, NetTablePort, ServerPort, ServerTcpPort};
+use log::{debug, error, info, warn};
+use mio::net::{TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
 use std::io::{self, IoSlice, Write};
-use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
 use std::time::Duration;
-use std::sync::{Mutex};
-use log::{warn, error, info, debug};
-use crate::server_ports::ServerTcpPort;
-
 
 /// Asynchronous write buffer (thread safe) for server. Buffer is FIFO
 /// Used by multiple (server or non-server) threads to queue data to be written later by the server
@@ -104,10 +99,10 @@ impl WBuffer {
         let waker = Waker::new(registry, token)?;
         return Ok(Self {
             data: Mutex::new(VecDeque::with_capacity(capacity)),
-            waker: waker
+            waker: waker,
         });
     }
-    
+
     /// Queue `data` into the buffer to be written later
     pub fn queue(&self, data: &[u8]) -> io::Result<()> {
         // Lock buffer
@@ -124,7 +119,7 @@ impl WBuffer {
 
         // Queue data to be written
         for b in data {
-            buf.push_back(*b); 
+            buf.push_back(*b);
         }
 
         return Ok(());
@@ -135,16 +130,16 @@ impl WBuffer {
     pub fn flush(&self, stream: &mut TcpStream) -> io::Result<usize> {
         // Lock buffer. Since socket I/O is non-blocking, will keep it locked during writes.
         let mut buf = self.data.lock().unwrap();
-        
+
         // Write until done, would block, or an error occurs
         // Loop is needed because write syscall could be interrupted
-        loop {    
+        loop {
             // Get internal buffer data as up to 2 contiguous slices
             let (slice1, slice2) = buf.as_slices();
-            
+
             // write_vectored expects an array of IoSlices
             let io_slices = [IoSlice::new(slice1), IoSlice::new(slice2)];
-            
+
             // Attempt to write
             match stream.write_vectored(&io_slices) {
                 Ok(n) => {
@@ -157,9 +152,12 @@ impl WBuffer {
                     if buf.is_empty() {
                         return Ok(n);
                     } else {
-                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "Write incomplete, would block."))
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Write incomplete, would block.",
+                        ));
                     }
-                },
+                }
                 Err(e) => {
                     if e.kind() == io::ErrorKind::Interrupted {
                         // Syscall interrupted. Just retry the write
@@ -179,24 +177,22 @@ impl WBuffer {
     }
 }
 
-
 /// Server states
-#[derive(Clone, Copy)] 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     /// No client is currently connected to any TCP port
-    Disconnected, 
-    
+    Disconnected,
+
     /// A client is connected to at least one TCP port, but not all TCP ports. The count tracks
     /// how many clients are connected so far
     Connecting(usize),
-    
+
     /// The same client (by IP) is connected to all TCP ports, but handshake has not been completed
-    Connected, 
-    
+    Connected,
+
     /// The same client (by IP) is connected to all TCP ports and handshake has been completed
     Handshook,
 }
-
 
 /// Tokens to identify what a polled event originates from
 struct Tokens;
@@ -204,60 +200,36 @@ impl Tokens {
     // Server tokens
     pub const LISTENER_CTRL: Token = Token(0);
     pub const LISTENER_CMD: Token = Token(1);
-    pub const LISTENER_NT:  Token = Token(2);
+    pub const LISTENER_NT: Token = Token(2);
     pub const LISTENER_LOG: Token = Token(3);
 
     // Client tokens
     pub const STREAM_CMD: Token = Token(4);
-    pub const STREAM_NT:  Token = Token(5);
+    pub const STREAM_NT: Token = Token(5);
     pub const STREAM_LOG: Token = Token(6);
-    
+
     // Write buffer tokens
     pub const WBUF_CMD: Token = Token(7);
-    pub const WBUF_NT:  Token = Token(8);
+    pub const WBUF_NT: Token = Token(8);
     pub const WBUF_LOG: Token = Token(9);
 }
 
-/// Server ports
-struct Ports { 
-    // TODO: Controller UDP port
-    cmd: ServerTcpPort,
-    nt:  ServerTcpPort,
-    log: ServerTcpPort
-}
+type MessageHandler = fn(&mut dyn ServerPort, &State, &Message) -> Option<State>;
 
-/// Parsers for read data on each port
-struct Parsers {
-    handshake: HandshakeParser,
-    // TODO: NT parser
-}
-
-/// Buffers for data waiting to be written to each port
-struct ServerWBuffers {
-    // TODO: Controller buffer
-    cmd: WBuffer,
-    nt:  WBuffer,
-    log: WBuffer,
-}
-
-// Server implementation
+/// Server implementation
 pub struct Server {
     // Server state
     state: State,
     poll: Poll,
     events: Events,
     client_ip: Option<IpAddr>,
-    
+
     // Port objects
-    ports: Ports,
-
-    // Data parsers for read data
-    parsers: Parsers,
-
-    // Write buffers
-    wbuffers: ServerWBuffers
+    // TODO: Controller port
+    cmd_port: CommandPort,
+    nt_port: NetTablePort,
+    log_port: LogPort,
 }
-
 impl Server {
     /// Create a new server instance
     /// Arguments:
@@ -265,56 +237,56 @@ impl Server {
     /// - cmd_addr:  Address to listen on for command TCP connections
     /// - nt_addr:   Address to listen on for net table TCP connections
     /// - log_addr:  Address to listen on for log TCP connections
-    pub fn bind(ctrl_addr: SocketAddr, cmd_addr: SocketAddr, nt_addr: SocketAddr, log_addr: SocketAddr) -> io::Result<Self> {
-        let poll        = Poll::new()?;
-        let port_cmd    = ServerTcpPort::bind_listener(
-            cmd_addr, 
-            poll.registry(), 
+    pub fn bind(
+        ctrl_addr: SocketAddr,
+        cmd_addr: SocketAddr,
+        nt_addr: SocketAddr,
+        log_addr: SocketAddr,
+    ) -> io::Result<Self> {
+        let poll = Poll::new()?;
+        // TODO: Controller port
+        let port_cmd = CommandPort::bind(
+            "command",
+            cmd_addr,
+            poll.registry(),
             Tokens::LISTENER_CMD,
-            "command"
+            Tokens::STREAM_CMD,
         )?;
-        let port_nt     = ServerTcpPort::bind_listener(
+        let port_nt = NetTablePort::bind(
+            "net table",
             nt_addr,
             poll.registry(),
             Tokens::LISTENER_NT,
-            "net table"
+            Tokens::STREAM_NT,
         )?;
-        let port_log    = ServerTcpPort::bind_listener(
+        let port_log = LogPort::bind(
+            "log",
             log_addr,
             poll.registry(),
             Tokens::LISTENER_LOG,
-            "log"
+            Tokens::STREAM_LOG,
         )?;
-        let wbuffer_cmd = WBuffer::new(64,   poll.registry(), Tokens::WBUF_CMD)?;
-        let wbuffer_nt  = WBuffer::new(1042, poll.registry(), Tokens::WBUF_NT)?;
-        let wbuffer_log = WBuffer::new(8192, poll.registry(), Tokens::WBUF_LOG)?;
+        // let wbuffer_cmd = WBuffer::new(64,   poll.registry(), Tokens::WBUF_CMD)?;
+        // let wbuffer_nt  = WBuffer::new(1042, poll.registry(), Tokens::WBUF_NT)?;
+        // let wbuffer_log = WBuffer::new(8192, poll.registry(), Tokens::WBUF_LOG)?;
         return Ok(Self {
             state: State::Disconnected,
             poll: poll,
             events: Events::with_capacity(16),
             client_ip: None,
-            ports: Ports {
-                cmd: port_cmd,
-                nt:  port_nt,
-                log: port_log,
-            },
-            parsers: Parsers {
-                handshake: HandshakeParser::new(), 
-            },
-            wbuffers: ServerWBuffers {
-                cmd: wbuffer_cmd,
-                nt:  wbuffer_nt,
-                log: wbuffer_log,
-            },
+            cmd_port: port_cmd,
+            nt_port: port_nt,
+            log_port: port_log,
         });
     }
-    
+
     /// Get the IP address of the current client
     /// If a client is not fully connected with a completed handshake, None is returned
     pub fn client_ip(&self) -> Option<IpAddr> {
+        // TODO: rewrite this
         match self.state {
             State::Connected => return self.client_ip,
-            _ => return None
+            _ => return None,
         }
     }
 
@@ -326,19 +298,19 @@ impl Server {
     pub fn run(&mut self, duration: Option<Duration>) -> io::Result<()> {
         // Poll for events
         if let Err(e) = self.poll.poll(&mut self.events, duration) {
-            match e.kind(){
-                io::ErrorKind::WouldBlock |
-                io::ErrorKind::Interrupted | 
-                io::ErrorKind::TimedOut => {
+            match e.kind() {
+                io::ErrorKind::WouldBlock
+                | io::ErrorKind::Interrupted
+                | io::ErrorKind::TimedOut => {
                     return Ok(());
-                },
+                }
                 _ => return Err(e),
             }
         }
 
         // Take the events loop from self (so self can be mutable when invoking other functions)
         let events = std::mem::replace(&mut self.events, Events::with_capacity(0));
-       
+
         // Process each event
         let res = self.handle_events(&events);
 
@@ -347,420 +319,256 @@ impl Server {
         return res;
     }
 
-
-
-
     // =============================================================================================
     // Event handling
     // =============================================================================================
 
     fn handle_events(&mut self, events: &Events) -> io::Result<()> {
         for event in events {
-            let token = event.token();
-            let mut data: [u8; 1024];
-            let mut new_state: Option<State>;
-            let mut call_again: bool;
-            let mut count: usize;
-            loop{
-                match token {
+            // Loop over possible interests because the same event could have both flags set
+            // (depends on underlying OS with mio library how that works)
+            // And the server may need to change state between them. So functionally treat them as
+            // if they were two seperate events
+            for interest in [Interest::READABLE, Interest::WRITABLE] {
+                // Skip interests this event is not for
+                if interest == Interest::READABLE && !event.is_readable() {
+                    continue;
+                }
+                if interest == Interest::WRITABLE && !event.is_writable() {
+                    continue;
+                }
+
+                // Handle this event/interest combo
+                let client_ip = self.client_ip();
+                let new_state = match event.token() {
                     Tokens::LISTENER_CMD => {
-                        (new_state, call_again) = Self::accept_one(&mut self.ports.cmd, self.state, self.client_ip);
+                        Self::do_accept(&mut self.cmd_port, self.state, client_ip)
                     }
                     Tokens::LISTENER_NT => {
-                        (new_state, call_again) = Self::accept_one(&mut self.ports.nt, self.state, self.client_ip);
+                        Self::do_accept(&mut self.nt_port, self.state, client_ip)
                     }
                     Tokens::LISTENER_LOG => {
-                        (new_state, call_again) = Self::accept_one(&mut self.ports.log, self.state, self.client_ip);
+                        Self::do_accept(&mut self.log_port, self.state, client_ip)
                     }
-                    Tokens::STREAM_CMD => {
-                        if event.is_readable() {
-                            (count, new_state, call_again) = Self::read_client(&mut data, &mut self.ports.cmd);
-                            if count > 0{
-                                self.handle_cmd_bytes(&data[0..count]);
-                            }
-                        } else if event.is_writable() { 
-                            // TODO: Implement writing (handshake response)
-                        }
-                    },
-                    Tokens::STREAM_NT => {
-                        if event.is_readable() {
-                            (count, new_state, call_again) = Self::read_client(&mut data, &mut self.ports.nt);
-                            if count > 0{
-                                self.handle_nt_bytes(&data[0..count]);
-                            }
-                        } else if event.is_writable() { 
-                            // TODO: Implement writing
-                        }
-                    },
-                    Tokens::STREAM_LOG => {
-                        if event.is_readable() {
-                            error!("BUG: Readable event on log client");
-                        } else if event.is_writable() { 
-                            // TODO: Implement writing
-                        }
-                    },
+                    Tokens::STREAM_CMD if interest == Interest::READABLE => {
+                        Self::do_read(&mut self.cmd_port, &self.state, Self::handle_cmd_message)
+                    }
+                    Tokens::STREAM_CMD if interest == Interest::WRITABLE => {
+                        // TODO: Implement write
+                        None
+                    }
+                    Tokens::STREAM_NT if interest == Interest::READABLE => {
+                        Self::do_read(&mut self.nt_port, &self.state, Self::handle_nt_message)
+                    }
+                    Tokens::STREAM_NT if interest == Interest::WRITABLE => {
+                        // TODO: Implement write
+                        None
+                    }
+                    Tokens::STREAM_LOG if interest == Interest::WRITABLE => {
+                        // TODO: Implement write
+                        None
+                    }
                     Tokens::WBUF_CMD => {
-                        // TODO: Implement writing (handshake response)
+                        // TODO: Implement write
+                        None
                     }
                     Tokens::WBUF_NT => {
-                        // TODO: Implement writing
+                        // TODO: Implement write
+                        None
                     }
                     Tokens::WBUF_LOG => {
-                        // TODO: Implement writing
+                        // TODO: Implement write
+                        None
                     }
-                    _ => error!("Invalid token encountered"),
-                }
+                    _ => {
+                        error!("Invalid token encountered");
+                        None
+                    }
+                };
+
+                // Change the server state if needed
                 if let Some(ns) = new_state {
                     self.change_state(ns);
-                }
-                if !call_again {
-                    // mio requires that an event be fully drained (until would block) or it will
-                    // not be fired again (necessarily, implementation dependent)
-                    break;
                 }
             }
         }
         return Ok(());
     }
 
-    /// Accept (and/or reject) one incoming connection on the given `port` based on the current
-    /// server `state` and the given `client_ip` of a currently connecting/connected client. This
-    /// function will determine if a state transition is needed and return the new state if so, else
-    /// it will return none. This function also returns a bool indicating if it needs to be called
-    /// again to drain the available mio events
-    fn accept_one(port: &mut ServerTcpPort, state: State, client_ip: Option<IpAddr>) -> (Option<State>, bool) {
-        let mut new_state: Option<State> = None;
-        let mut call_again: bool = true;
-        
-        // Attempt to accept a client connection on the given port
-        let mut accepted_ip: Option<IpAddr> = None;
-        let mut rejected_ip: Option<IpAddr> = None;
-        match port.accept_stream(){
-            Ok(ip) => {
-                // This port accepted its first client
-                if client_ip.is_some_and(|it| it != ip) {
-                    // This port accepted a client from a different IP
-                    port.drop_stream(None);
-                    rejected_ip = Some(ip);
-                } else {
-                    // Either no established client IP yet or this client is from the same IP
-                    accepted_ip = Some(ip);
-                }
-            },
-            Err(AcceptStreamError::AlreadyConnectedError(ip)) => {
-                // A second client attempted to connect to this port
-                rejected_ip = Some(ip);
-            },
-            Err(AcceptStreamError::IoError(e)) => {
-                // IO error occurred during accept
-                match e.kind() {
-                    io::ErrorKind::WouldBlock => call_again = false, // No more connections
-                    io::ErrorKind::Interrupted => {},   // syscall interrupted. Retry
-                    _ => warn!("Failed to accept incoming connection: {}", e),
-                }
-            }
-        }
+    /// Accept clients on a specific port and handle accepted/rejected connections. Returns the new
+    /// server state if it should transition, else returns None
+    fn do_accept(
+        port: &mut impl ServerTcpPort,
+        state: State,
+        client_ip: Option<IpAddr>,
+    ) -> Option<State> {
+        match port.accept_client() {
+            Ok((accepted_ip, rejected_ips)) => {
+                match state {
+                    State::Disconnected | State::Connecting(_) => {
+                        // If either:
+                        //   1. Multiple clients were accepted and some were then rejected or
+                        //   2. An accepted client is from a different IP than the client previously
+                        //      accepted on a different port
+                        // Then drop all connections by sending the server into the disconected state
+                        if rejected_ips.len() > 0
+                            || accepted_ip.is_some_and(|a| client_ip.is_some_and(|c| a != c))
+                        {
+                            warn!(
+                                "Multiple clients attempted to connect to the server. Dropping all."
+                            );
+                            return Some(State::Disconnected);
+                        }
 
-        // Handle state transitions
-        if let Some(ip) = accepted_ip {
-            debug!("Connection from {} on {} port accepted", ip, port.name);
-            match state {
-                State::Disconnected => new_state = Some(State::Connecting(1)),
-                State::Connecting(2) => new_state = Some(State::Connected),
-                State::Connecting(n) => new_state = Some(State::Connecting(n+1)),
-                State::Connected|State::Handshook => {
-                    // This should not be possible since each port must already have a client
-                    error!("BUG: Server accepted a connection while already fully connected");
-                    new_state = Some(State::Disconnected); // Attempt to recover by resetting
-                }
-            }
-        } else if let Some(_) = rejected_ip {
-            match state {
-                State::Disconnected|State::Connecting(_) => {
-                    warn!("Multiple different clients attempted to connect. Disconnecting all");
-                    new_state = Some(State::Disconnected);
-                },
-                State::Connected|State::Handshook => {
-                    info!("Rejected connection b/c this server already has a connected client");
-                }
-            }
-        }
-
-        return (new_state, call_again);
-    }
-  
-    /// Read a chunk of data from the given `port` into the given `buffer`. This function may read
-    /// up to as many bytes as the given buffer's size. The actual number of bytes read will be
-    /// returned along with a new state (if transition is required now) and a bool indicating if
-    /// this function should be called again to fully drain readable bytes
-    fn read_client(buf: &mut[u8], port: &mut ServerTcpPort) -> (usize, Option<State>, bool) {
-        let mut new_state: Option<State> = None;
-        let mut call_again = true;
-        let mut count: usize = 0;
-
-        // Read a chunk of data from the client
-        match port.read_from_stream(buf) {
-            Ok(0) => {
-                // Remote side closed cleanly (EOF)
-                info!("Client closed {} port. Disconnecting.", port.name);
-                new_state = Some(State::Disconnected);
-            },
-            Ok(n) => {
-                debug!("Read {} bytes on {} port", n, port.name);
-                count = 0;
-            },
-            Err(e) => {
-                match e.kind() {
-                    io::ErrorKind::WouldBlock => call_again = false, // Have handled all data
-                    io::ErrorKind::Interrupted => {},                // syscall interrupted. Retry
-                    _ => { 
-                        // Remote side dropped
-                        info!("Client connection lost on {} port. Disconnecting.", port.name);
-                        new_state = Some(State::Disconnected);
+                        // Otherwise, trigger a state change based on how many connections the server now
+                        // has
+                        match state {
+                            State::Disconnected => return Some(State::Connecting(1)),
+                            State::Connecting(2) => return Some(State::Connected),
+                            State::Connecting(n) => return Some(State::Connecting(n + 1)),
+                            _ => unreachable!("Cannot get here. See outter match arm."),
+                        }
+                    }
+                    State::Connected | State::Handshook => {
+                        // Already have an estableished client
+                        warn!("A different client tried to connect. It was dropped.");
+                        return None;
                     }
                 }
             }
+            Err(e) => {
+                // Error during accept. Assume client closed before server accepted and do not
+                // trigger any state change.
+                debug!("Got IoError({:?}) while accepting connection", e.kind());
+                return None;
+            }
         }
+    }
 
-        return (count, new_state, call_again);
+    /// Read and handle messages from the given client
+    fn do_read(
+        port: &mut impl ServerTcpPort,
+        state: &State,
+        handler: MessageHandler,
+    ) -> Option<State> {
+        let mut new_state: Option<State> = None;
+        // Loop until there is no message. This is to ensure that mio event is fully drained
+        // otherwise it may not fire again
+        loop {
+            match port.read() {
+                Ok(Message::NoMessage) => break,
+                Ok(m) => new_state = handler(port, state, &m),
+                Err(_) => {
+                    // NOTE: Debug message here because the port's read() function should have
+                    // already logged a more detailed error message
+                    debug!("Reading {} port failed. Connection lost.", port.name());
+                    new_state = Some(State::Disconnected);
+                }
+            }
+        }
+        return new_state;
     }
 
     // =============================================================================================
     // Reading from clients
     // =============================================================================================
 
-    /// Handle a byte read from the command port during handshaking
-    fn handle_cmd_byte_handshake(&mut self, b: &u8) {
-        // The first thing send on the command port is handshake data. Until handshaking
-        // completes, each byte is assumed to be part of the handshake.
-        match self.parsers.handshake.parse(b) {
-            Some(remote_versions) => {
-                // Generate handshake response
-                let mut response: [u8; 8] = [0u8; 8];
-                debug!("Client versions: {:?}", remote_versions);
-                let version = HandshakeGenerator::select_from_remote_versions(remote_versions);
-                debug!("Server selected version: {}", version);
-                let Ok(size) = HandshakeGenerator::for_single_version(&mut response, version) else {
-                    error!("Failed to reply to client's handshake. Disconnecting");
-                    self.do_disconnect();
-                    return;
-                };
-
-                // Reset the handshake parser now. It would be legal for a client
-                // to receive an invalid handshake (PROTOCOL_INVALID response)
-                // And for that client to then attempt to handshake again. The server
-                // will not disconnect clients upon a failed handshake. It waits for the
-                // client to disconnect or to retry the handshake
-                self.parsers.handshake.reset();
-                
-                // Send handsake to the client
-                self.queue_raw_cmd_write(&response[0..size]).ok();
-
-                // If the server selected a protocol version, valid handshake complete
-                if size != HandshakeGenerator::size_for_num_versions(0){
-                    self.do_handshook();
-                } else {
-                    warn!("Client sent invalid versions during handshaking.");
-                }
-            },
-            None => { /* Not done parsing handshake yet */ } 
-        }
-    }
-
-    /// Handle a byte read from the command port after handshaking
-    fn handle_cmd_byte_normal(&mut self, b: &u8) {
-        // TODO: Parse
-    }
-
-    /// Handle bytes read from the command port
-    fn handle_cmd_bytes(&mut self, data: &[u8]) {
-        // NOTE: for loop is **outside** the state check since the handshake could complete
-        //       in the middle of `data`'s bytes, changing server state
-        for b in data {
-            match self.state {
-                State::Connected => self.handle_cmd_byte_handshake(b),
-                State::Handshook => self.handle_cmd_byte_normal(b),
-                _ => { /* Shouldn't ever get here */ }
+    fn handle_cmd_message(
+        port: &mut dyn ServerPort,
+        state: &State,
+        msg: &Message,
+    ) -> Option<State> {
+        match (state, msg) {
+            (State::Handshook, Message::Command(cmd)) => {
+                // TODO: Implement command handler callbacks
+                return None;
             }
-        }
-    }
-
-    /// Handle bytes read from the net table port
-    fn handle_nt_bytes(&mut self, data: &[u8]) {
-        // TODO: Parse 
-    }
-
-    /// Handle bytes read from the log port
-    fn handle_log_bytes(&mut self, _: &[u8]) {
-        // The client (DS) should never send data to the server (robot) on the log port
-        // Log message are only sent from robot (server) to client (DS)
-        warn!("Data received on log port, client is misbehaving!");
-    }
-
-
-    // =============================================================================================
-    // Writing to clients
-    // =============================================================================================
-
-    /// Queue a complete message for write. This function **is** thread safe.
-    /// Parameters:
-    ///     data: Complete message. Must be complete or thread safety issues can occur mixing up
-    ///           messages
-    fn queue_raw_cmd_write(&self, data: &[u8]) -> io::Result<()> {
-        match self.state {
-            State::Connected|State::Handshook => {
-                // Queue data to be written
-                // NOTE: Implemented in Connected state even though it is not expected to be written
-                // here since writes to command port are not actually disabled by server in
-                // connected state. Just not used
-                return self.wbuffer.cmd.queue(data);
+            (State::Handshook, _) => {
+                error!("BUG: Got unexpected message type in handshook state");
+                return None;
+            }
+            (State::Connected, Message::Handshake(remote_versions)) => {
+                // Respond to handshake
+                debug!("Client versions: {:?}", remote_versions);
+                let version = if remote_versions.contains(&PROTOCOL_VERSION) {
+                    debug!("Server selected version: {}", PROTOCOL_VERSION);
+                    PROTOCOL_VERSION
+                } else {
+                    warn!("Client sent unsupported versions during handshaking.");
+                    PROTOCOL_INVALID
+                };
+                // TODO: Write Message::Handshake(vec![version])
+                if version != PROTOCOL_INVALID {
+                    // Only transition state after successful handsake for two reasons
+                    // 1. Avoids trying to respond to improper messages
+                    // 2. If the client wanted to retry handsahking with a different fallback set of
+                    //    versions that would be legal
+                    return Some(State::Handshook);
+                }
+                return None;
+            }
+            (State::Connected, _) => {
+                error!("BUG: Got unexpected message type in connected state");
+                return None;
             }
             _ => {
-                // We should never get here. The only thing written over the command port is the
-                // handshake response written by the server
-                warn!("Attempted write to command port in an invalid server state!");
-                return Err(io::Error::new(io::ErrorKind::NotConnected, 
-                            "Command port is not ready to write"));
+                error!("BUG: Server tried to read command port in illegal state");
+                return None;
             }
         }
     }
 
-    // TODO public functions to queue data on net table and log ports
-
+    fn handle_nt_message(port: &mut dyn ServerPort, state: &State, msg: &Message) -> Option<State> {
+        // TODO
+        return None;
+    }
 
     // =============================================================================================
     // State transitions
     // =============================================================================================
 
-    /// Transition to State::Disconnected
-    fn do_disconnect(&mut self) {
-        debug!("Starting transition to Disconnected state.");
-
-        // Stop polling clients before dropping the stream objects
-        match self.state{
+    fn change_state(&mut self, new_state: State) {
+        match new_state {
+            State::Disconnected => {
+                debug!("Starting transition to Disconnected state.");
+                self.cmd_port.drop_client(Some(self.poll.registry()));
+                self.nt_port.drop_client(Some(self.poll.registry()));
+                self.log_port.drop_client(Some(self.poll.registry()));
+                debug!("Server in Disconnected state.");
+            }
+            State::Connecting(1) => {
+                // Transition to Connecting(1) is the actual transition into connecting
+                debug!("Starting transition to Connecting(1) state.");
+                self.cmd_port.reset_read_state();
+                self.nt_port.reset_read_state();
+                self.log_port.reset_read_state();
+                // TODO: Reset write states
+                debug!("Server in Connecting(1) state");
+            }
+            State::Connecting(n) => {
+                // Other changes to Connecting(n) are just tracking number of connections and are
+                // not really treated as state changes
+                debug!("Starting transition to Connecting({}) state.", n);
+                debug!("Server in Connecting({}) state", n);
+            }
             State::Connected => {
-                // When transitioning into connected state, the server will poll only on the command
-                // port so it can process handshakes
-                if let Some(client_cmd) = &mut self.client.cmd {
-                    self.poll.registry().deregister(client_cmd).ok();
-                }
-            },
+                debug!("Starting transition to Connected state.");
+                self.cmd_port
+                    .poll_client(&self.poll.registry(), Some(Interest::READABLE));
+                info!("Client connected. Waiting for handshake");
+            }
             State::Handshook => {
-                // When transitioning into handshook state, the server will start polling all
-                // clients and the UDP controller port
-                if let Some(client_cmd) = &mut self.client.cmd {
-                    self.poll.registry().deregister(client_cmd).ok();
-                }
-                if let Some(client_nt)  = &mut self.client.nt{
-                    self.poll.registry().deregister(client_nt).ok();
-                }
-                if let Some(client_log) = &mut self.client.log {
-                    self.poll.registry().deregister(client_log).ok();
-                }
-                // TODO: Controller port?
-            },
-            _ => {
-                // deregister on something that was never registered results in undefined behavior
+                debug!("Starting transition to Handshook state.");
+                info!("Handshake with client completed.");
+                self.cmd_port
+                    .poll_client(&self.poll.registry(), Some(Interest::READABLE));
+                self.nt_port
+                    .poll_client(&self.poll.registry(), Some(Interest::READABLE));
+                // NOTE: No need to poll log port as it is only used to write from server to client
+                // TODO: Start polling UDP port
+                debug!("Server in Handshook state");
             }
         }
-
-        // Disconnect any clients still connected
-        drop(self.client.cmd.take());
-        drop(self.client.nt.take());
-        drop(self.client.log.take());
-        self.client.ip = None;
-
-        // State change
-        debug!("Server in Disconnected state.");
-        self.state = State::Disconnected;
-    }
-
-    /// Transition to State::Connecting
-    fn do_connecting(&mut self){
-        debug!("Starting transition to Connecting state.");
-
-        if self.client.ip.is_none(){
-            error!("Client IP was unset during transition to connecting state");
-            self.do_disconnect();
-        }
-
-        // Since the first port to connect could be the command port, make sure the handshake
-        // parser is clean and ready for reuse before entering this state
-        self.parsers.handshake.reset();
-
-        // Clear write buffers when a new client starts connecting to ensure previously in-flight
-        // data will not be sent.
-        self.wbuffer.cmd.reset();
-        self.wbuffer.nt.reset();
-        self.wbuffer.log.reset();
-
-        // TODO: Clear read buffers (parsers)
-        
-        // Do state change
-        debug!("Server in Connecting state");
-        self.state = State::Connecting;  
-    }
-
-    /// Transition to State::Connected
-    fn do_connected(&mut self) {
-        debug!("Starting transition to Connected state.");
-        
-        // Start polling **only** the command client. We do not want to read from other ports
-        // until after handshake is complete. Since we cannot ignore polled events safely with mio,
-        // do not start polling until we are ready to handle such events on other ports.
-        let Some(client_cmd) = &mut self.client.cmd else {
-            error!("Client was missing during transition to connected state");
-            self.do_disconnect();
-            return;
-        };
-        if let Err(_) = self.poll.registry().register(client_cmd, Tokens::STREAM_CMD, Interest::READABLE) {
-            error!("Failed to setup to poll command client. Disconnecting.");
-            self.do_disconnect();
-            return;
-        }
-
-        // State change (ONLY SET AFTER EVERYTHING IS REGISTERED or calls to do_disconnect will
-        // attempt to unregister incorrectly)
-        debug!("Server in Connected state");
-        info!("Client connected. Waiting for handshake");
-        self.state = State::Connected;
-    }
-
-    /// Transition to State::Handshook
-    fn do_handshook(&mut self) {
-        debug!("Starting transition to Handshook state.");
-        info!("Handshake with client completed.");
-        
-        let (Some(client_cmd), Some(client_nt), Some(client_log)) = 
-                (&mut self.client.cmd, &mut self.client.nt, &mut self.client.log) else {
-            error!("Client was missing during transition to connected state");
-            self.do_disconnect();
-            return;
-        };
-        if let Err(_) = self.poll.registry().register(client_cmd, Tokens::STREAM_CMD, Interest::READABLE) {
-            error!("Failed to setup to poll command client. Disconnecting.");
-            self.do_disconnect();
-            return;
-        }
-        if let Err(_) = self.poll.registry().register(client_nt,  Tokens::STREAM_NT,  Interest::READABLE) {
-            error!("Failed to setup to poll NT client. Disconnecting.");
-            self.poll.registry().deregister(client_cmd).ok();
-            self.do_disconnect();
-            return;
-        }
-        if let Err(_) = self.poll.registry().register(client_log, Tokens::STREAM_LOG, Interest::READABLE) {
-            error!("Failed to setup to poll log client. Disconnecting.");
-            self.poll.registry().deregister(client_log).ok();
-            self.poll.registry().deregister(client_nt).ok();
-            self.do_disconnect();
-            return;
-        }
-        
-        // TODO: Start polling UDP port
-
-        // State change (ONLY SET AFTER EVERYTHING IS REGISTERED or calls to do_disconnect will
-        // attempt to unregister incorrectly)
-        debug!("Server in Handshook state");
-        self.state = State::Handshook;
+        self.state = new_state;
     }
 }

@@ -149,7 +149,7 @@ pub trait Parser {
 /// Used to indicate there is no valid protocol version during handshaking
 ///
 /// THIS MUST NEVER CHANGE OR IT WILL BREAK HANDSHAKING!
-const PROTOCOL_INVALID: u32 = 0;
+pub const PROTOCOL_INVALID: u32 = 0;
 
 /// The current protocol version implemented by this side
 ///
@@ -167,7 +167,7 @@ const PROTOCOL_INVALID: u32 = 0;
 /// - The COBS library version changes (COBS is standardized)
 /// - CRC implementation changes (but algorithm does not)
 /// - Bugs are fixed that correct frame structure or crc calculation in specific cases
-const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Parser to parse handshake message data into a set of versions
 pub struct HandshakeParser {
@@ -222,91 +222,6 @@ impl Parser for HandshakeParser {
     fn reset(&mut self) {
         self.count = 0;
         self.versions.clear();
-    }
-}
-
-/// Possible errors while creating a handshake message
-pub enum HandshakeCreateError {
-    /// The buffer provided to write the message into was too small
-    DestBufTooSmallError,
-}
-
-/// Handshake message / response generator
-pub struct HandshakeGenerator {}
-
-impl HandshakeGenerator {
-    /// Gets the size of a handshake message (in bytes) that lists `n` versions
-    pub const fn size_for_num_versions(n: usize) -> usize {
-        return size_of::<u32>() * (n + 1);
-    }
-
-    /// Selects a protocol version that this local side supports from the set in `remote_versions`.
-    /// If no version supported by this local side is present in `remote_versions`, this function
-    /// will return [`PROTOCOL_INVALID`].
-    pub fn select_from_remote_versions(remote_versions: &Vec<u32>) -> u32 {
-        if remote_versions.contains(&PROTOCOL_VERSION) {
-            return PROTOCOL_VERSION;
-        }
-        return PROTOCOL_INVALID;
-    }
-
-    /// Creates a handshake message indicating a single supported `version`.
-    /// A handshake message will be generated into `outbuf` indicating the selected version.
-    /// `outbuf` must be large enough to indicate one version (see
-    /// [`size_for_num_versions`](HandshakeGenerator::size_for_num_versions)).
-    ///
-    /// If `version` is PROTOCOL_INVALID, this will instead generate a response message indicating
-    /// that no version was selected. The size returned from this
-    ///
-    /// If `outbuf` is too small, this function will return
-    /// [`DestBufTooSmallError`](HandshakeCreateError::DestBufTooSmallError) instead of the
-    /// generated message size
-    pub fn for_single_version(
-        outbuf: &mut [u8],
-        version: u32,
-    ) -> Result<usize, HandshakeCreateError> {
-        if version == PROTOCOL_INVALID {
-            return HandshakeGenerator::create(outbuf, &vec![]);
-        } else {
-            return HandshakeGenerator::create(outbuf, &vec![version]);
-        }
-    }
-
-    /// Creates a handshake message indicating this side's protocol version. The message will be
-    /// generated into `outbuf` (must be large enough to hold one version, see
-    /// [`size_for_num_versions`](HandshakeGenerator::size_for_num_versions)
-    ///
-    /// This function will return the size of the generated message unless `outbuf` is too small, in
-    /// which case it will return
-    /// [`DestBufTooSmallError`](HandshakeCreateError::DestBufTooSmallError)
-    pub fn for_local_version(outbuf: &mut [u8]) -> Result<usize, HandshakeCreateError> {
-        return HandshakeGenerator::create(outbuf, &vec![PROTOCOL_VERSION]);
-    }
-
-    /// Creates a handshake message indicating the supported `versions` provided. The message will
-    /// be generated into `outbuf`.
-    ///
-    /// This function returns the size of the generated message, unless `outbuf` is too small for
-    /// the number of `versions` provided. See
-    /// [`size_for_num_versions`](HandshakeGenerator::size_for_num_versions)
-    ///
-    /// THE STRUCTURE OF THESE MESSAGES MUST NEVER CHANGE
-    fn create(outbuf: &mut [u8], versions: &Vec<u32>) -> Result<usize, HandshakeCreateError> {
-        if outbuf.len() < HandshakeGenerator::size_for_num_versions(versions.len()) {
-            return Err(HandshakeCreateError::DestBufTooSmallError);
-        }
-        let mut len: usize = 0;
-        for i in 0..versions.len() + 1 {
-            let version = if i < versions.len() {
-                versions[i]
-            } else {
-                PROTOCOL_INVALID
-            };
-            let dest = &mut outbuf[(i * 4)..(i * 4) + 4];
-            dest.copy_from_slice(&version.to_le_bytes());
-            len += 4;
-        }
-        return Ok(len);
     }
 }
 
@@ -539,14 +454,14 @@ impl Parser for CommandParser {
 // =================================================================================================
 
 // TODO: Make sure this can be serialzied efficiently
-enum NtValue {
+pub enum NtValue {
     Integer(i64),
     Float(f64),
     String(String),
     Raw(Vec<u8>),
 }
 
-struct NtPair {
+pub struct NtPair {
     key: String,
     value: NtValue,
 }
@@ -582,7 +497,7 @@ impl Parser for NetTableParser {
 
 // NOTE: Not using Logger's Record data type directly as this is not a data type this crate owns and
 // thus it could change (which would require a protocol version change) unexpectedly
-struct LogEntry {
+pub struct LogEntry {
     level: String,
     target: String,
     message: String,
