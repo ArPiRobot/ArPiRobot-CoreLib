@@ -151,6 +151,7 @@ impl Server {
             poll.registry(),
             Tokens::LISTENER_CMD,
             Tokens::STREAM_CMD,
+            Tokens::WBUF_CMD,
         )?;
         let port_nt = NetTablePort::bind(
             "net table",
@@ -158,6 +159,7 @@ impl Server {
             poll.registry(),
             Tokens::LISTENER_NT,
             Tokens::STREAM_NT,
+            Tokens::WBUF_NT,
         )?;
         let port_log = LogPort::bind(
             "log",
@@ -165,6 +167,7 @@ impl Server {
             poll.registry(),
             Tokens::LISTENER_LOG,
             Tokens::STREAM_LOG,
+            Tokens::WBUF_LOG,
         )?;
         // let wbuffer_cmd = WBuffer::new(64,   poll.registry(), Tokens::WBUF_CMD)?;
         // let wbuffer_nt  = WBuffer::new(1042, poll.registry(), Tokens::WBUF_NT)?;
@@ -228,7 +231,7 @@ impl Server {
             // Loop over possible interests because the same event could have both flags set
             // (depends on underlying OS with mio library how that works)
             // And the server may need to change state between them. So functionally treat them as
-            // if they were two seperate events
+            // if they were two separate events
             for interest in [Interest::READABLE, Interest::WRITABLE] {
                 // Skip interests this event is not for
                 if interest == Interest::READABLE && !event.is_readable() {
@@ -397,11 +400,11 @@ impl Server {
                     warn!("Client sent unsupported versions during handshaking.");
                     PROTOCOL_INVALID
                 };
-                // TODO: Write Message::Handshake(vec![version])
+                port.queue_write(&Message::Handshake(vec![version]));
                 if version != PROTOCOL_INVALID {
-                    // Only transition state after successful handsake for two reasons
+                    // Only transition state after successful handshake for two reasons
                     // 1. Avoids trying to respond to improper messages
-                    // 2. If the client wanted to retry handsahking with a different fallback set of
+                    // 2. If the client wanted to retry handshaking with a different fallback set of
                     //    versions that would be legal
                     return Some(State::Handshook);
                 }
@@ -453,9 +456,11 @@ impl Server {
                 // Transition to Connecting(1) is the actual transition into connecting
                 debug!("Starting transition to Connecting(1) state.");
                 self.cmd_port.reset_read_state();
+                self.cmd_port.reset_write_state();
                 self.nt_port.reset_read_state();
+                self.nt_port.reset_write_state();
                 self.log_port.reset_read_state();
-                // TODO: Reset write states
+                self.log_port.reset_write_state();
                 debug!("Server in Connecting(1) state");
             }
             State::Connecting(n) => {
