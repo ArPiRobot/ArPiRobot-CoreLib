@@ -423,3 +423,101 @@ impl ServerPort for LogPort {
 
 // =================================================================================================
 
+/*
+/// Asynchronous write buffer (thread safe) for server. Buffer is FIFO
+/// Used by multiple (server or non-server) threads to queue data to be written later by the server
+/// thread (event loop) using an mio Waker
+struct WBuffer {
+    /// Data waiting to be written
+    data: Mutex<VecDeque<u8>>,
+
+    /// Used to wake server event loop to process the buffer
+    waker: Waker,
+}
+
+impl WBuffer {
+    /// Create a new async write buffer with the given `capacity`. The buffer's waker will be
+    /// registered to the given mio `registry` using the provided `token` to signal when the buffer
+    /// is not empty (meaning it can be read)
+    pub fn new(capacity: usize, registry: &Registry, token: Token) -> io::Result<WBuffer> {
+        let waker = Waker::new(registry, token)?;
+        return Ok(Self {
+            data: Mutex::new(VecDeque::with_capacity(capacity)),
+            waker: waker,
+        });
+    }
+
+    /// Queue `data` into the buffer to be written later
+    pub fn queue(&self, data: &[u8]) -> io::Result<()> {
+        // Lock buffer
+        let mut buf = self.data.lock().unwrap();
+
+        // Use waker to indicate data is in a write buffer
+        // Do this BEFORE putting data in the buffer since it may error
+        // If this errors, queue is considered to have failed. In which case
+        // we do not want data in the buffer either
+        // Because this occurs while holding the buffer's mutex, this is safe
+        // since a reader would need to take the mutex. So any reader woken by the Waker will
+        // be able to read the expected data upon mutex release
+        self.waker.wake()?;
+
+        // Queue data to be written
+        for b in data {
+            buf.push_back(*b);
+        }
+
+        return Ok(());
+    }
+
+    /// Flush data in the buffer to the given tcp `stream`. This will return any error from the tcp
+    /// stream's write function. If Ok is returned, the write complted successfully.
+    pub fn flush(&self, stream: &mut TcpStream) -> io::Result<usize> {
+        // Lock buffer. Since socket I/O is non-blocking, will keep it locked during writes.
+        let mut buf = self.data.lock().unwrap();
+
+        // Write until done, would block, or an error occurs
+        // Loop is needed because write syscall could be interrupted
+        loop {
+            // Get internal buffer data as up to 2 contiguous slices
+            let (slice1, slice2) = buf.as_slices();
+
+            // write_vectored expects an array of IoSlices
+            let io_slices = [IoSlice::new(slice1), IoSlice::new(slice2)];
+
+            // Attempt to write
+            match stream.write_vectored(&io_slices) {
+                Ok(n) => {
+                    // Wrote n bytes. Remove the first n elements from the buffer
+                    buf.drain(..n);
+
+                    // If the buffer is not empty, return would block for the caller to handle
+                    // Expected that the caller will poll the stream to determine when it becomes
+                    // writable again, then call this function again
+                    if buf.is_empty() {
+                        return Ok(n);
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Write incomplete, would block.",
+                        ));
+                    }
+                }
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        // Syscall interrupted. Just retry the write
+                    } else {
+                        // Got an actual error
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clear the buffer
+    pub fn reset(&self) {
+        let mut buf = self.data.lock().unwrap();
+        buf.clear();
+    }
+}
+ */
