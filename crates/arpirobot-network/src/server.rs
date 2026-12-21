@@ -71,6 +71,7 @@
 
 use crate::protocol::{Message, PROTOCOL_INVALID, PROTOCOL_VERSION};
 use crate::server_ports::{CommandPort, LogPort, NetTablePort, ServerPort, ServerTcpPort};
+use crate::{Command, LogEntry, NtPair};
 use log::{debug, error, info, warn};
 use mio::{Events, Interest, Poll, Registry, Token};
 use std::io;
@@ -114,7 +115,16 @@ impl Tokens {
     pub const WBUF_LOG: Token = Token(9);
 }
 
-type MessageHandler = fn(&mut dyn ServerPort, &State, &Message) -> Option<State>;
+type CommandCallback = Box<dyn FnMut(&Command)>;
+type NtCallback = Box<dyn FnMut(&NtPair)>;
+
+/// Callbacks
+struct Callbacks {
+    cmd_callback: Option<CommandCallback>,
+    nt_callback: Option<NtCallback>,
+}
+
+type MessageHandler = fn(&mut dyn ServerPort, &State, &mut Callbacks, &Message) -> Option<State>;
 
 /// Server implementation
 pub struct Server {
@@ -128,6 +138,9 @@ pub struct Server {
     cmd_port: CommandPort,
     nt_port: NetTablePort,
     log_port: LogPort,
+
+    // Callbacks for received messages (called on thread calling Server's run function)
+    callbacks: Callbacks,
 }
 impl Server {
     /// Create a new server instance
@@ -178,6 +191,10 @@ impl Server {
             cmd_port: port_cmd,
             nt_port: port_nt,
             log_port: port_log,
+            callbacks: Callbacks {
+                cmd_callback: None,
+                nt_callback: None,
+            },
         });
     }
 
@@ -227,6 +244,26 @@ impl Server {
         return res;
     }
 
+    // TODO: Callback registration for commands and NT entries
+
+    pub fn queue_nt(&mut self, pair: NtPair) {
+        match self.nt_port.queue_write(&Message::NtPair(pair)) {
+            Err(_) => {
+                error!("Failed to queue net table message. Server is probably dead");
+            }
+            _ => {}
+        }
+    }
+
+    pub fn queue_log(&mut self, entry: LogEntry) {
+        match self.log_port.queue_write(&Message::LogEntry(entry)) {
+            Err(_) => {
+                error!("Failed to queue log message. Server is probably dead")
+            }
+            _ => {}
+        }
+    }
+
     // =============================================================================================
     // Event handling
     // =============================================================================================
@@ -258,15 +295,21 @@ impl Server {
                     Tokens::LISTENER_LOG => {
                         Self::do_accept(&mut self.log_port, self.state, client_ip)
                     }
-                    Tokens::STREAM_CMD if interest == Interest::READABLE => {
-                        Self::do_read(&mut self.cmd_port, &self.state, Self::handle_cmd_message)
-                    }
+                    Tokens::STREAM_CMD if interest == Interest::READABLE => Self::do_read(
+                        &mut self.cmd_port,
+                        &self.state,
+                        &mut self.callbacks,
+                        Self::handle_cmd_message,
+                    ),
                     Tokens::STREAM_CMD if interest == Interest::WRITABLE => {
                         Self::do_write(&mut self.cmd_port, &self.state, self.poll.registry())
                     }
-                    Tokens::STREAM_NT if interest == Interest::READABLE => {
-                        Self::do_read(&mut self.nt_port, &self.state, Self::handle_nt_message)
-                    }
+                    Tokens::STREAM_NT if interest == Interest::READABLE => Self::do_read(
+                        &mut self.nt_port,
+                        &self.state,
+                        &mut self.callbacks,
+                        Self::handle_nt_message,
+                    ),
                     Tokens::STREAM_NT if interest == Interest::WRITABLE => {
                         Self::do_write(&mut self.nt_port, &self.state, self.poll.registry())
                     }
@@ -364,6 +407,7 @@ impl Server {
     fn do_read(
         port: &mut impl ServerPort,
         state: &State,
+        callbacks: &mut Callbacks,
         handler: MessageHandler,
     ) -> Option<State> {
         let mut new_state: Option<State> = None;
@@ -372,7 +416,7 @@ impl Server {
         loop {
             match port.read() {
                 Ok(Message::NoMessage) => break,
-                Ok(m) => new_state = handler(port, state, &m),
+                Ok(m) => new_state = handler(port, state, callbacks, &m),
                 Err(_) => {
                     // NOTE: Debug message here because the port's read() function should have
                     // already logged a more detailed error message
@@ -396,7 +440,11 @@ impl Server {
                     Ok(_) => return None,
                     Err(e) => {
                         if e.kind() == io::ErrorKind::WouldBlock {
-                            Self::poll_client(port, registry, Some(Interest::READABLE | Interest::WRITABLE));
+                            Self::poll_client(
+                                port,
+                                registry,
+                                Some(Interest::READABLE | Interest::WRITABLE),
+                            );
                             return None;
                         } else {
                             error!("Writing {} port failed. Connection lost.", port.name());
@@ -419,11 +467,14 @@ impl Server {
     fn handle_cmd_message(
         port: &mut dyn ServerPort,
         state: &State,
+        callbacks: &mut Callbacks,
         msg: &Message,
     ) -> Option<State> {
         match (state, msg) {
             (State::Handshook, Message::Command(cmd)) => {
-                // TODO: Implement command handler callbacks
+                if let Some(c) = &mut callbacks.cmd_callback {
+                    c(cmd);
+                }
                 return None;
             }
             (State::Handshook, _) => {
@@ -466,9 +517,28 @@ impl Server {
         }
     }
 
-    fn handle_nt_message(port: &mut dyn ServerPort, state: &State, msg: &Message) -> Option<State> {
-        // TODO
-        return None;
+    fn handle_nt_message(
+        port: &mut dyn ServerPort,
+        state: &State,
+        callbacks: &mut Callbacks,
+        msg: &Message,
+    ) -> Option<State> {
+        match (state, msg) {
+            (State::Handshook, Message::NtPair(pair)) => {
+                if let Some(c) = &mut callbacks.nt_callback {
+                    c(pair);
+                }
+                return None;
+            }
+            (State::Handshook, _) => {
+                error!("BUG: Got unexpected message type in handshook state");
+                return None;
+            }
+            _ => {
+                error!("BUG: Server tried to read net table port in illegal state");
+                return None;
+            }
+        }
     }
 
     // =============================================================================================
