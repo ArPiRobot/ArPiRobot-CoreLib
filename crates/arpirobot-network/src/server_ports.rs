@@ -232,7 +232,9 @@ impl TcpPortInternal {
             && let Some(r) = registry
             && self.stream_registered
         {
-            r.deregister(s);
+            if let Err(_) = r.deregister(s) {
+                error!("Poll dregistre failed on {} port", self.name);
+            }
             self.stream_registered = false;
         } else if self.stream.is_some() && self.stream_registered {
             // This is indicative of a server bug, but still drop the client connection
@@ -254,13 +256,23 @@ impl TcpPortInternal {
         } else if self.stream_registered {
             // Trying to deregister
             self.stream_registered = false;
-            registry.deregister(s);
+            if let Err(_) = registry.deregister(s) {
+                error!("Poll dregistre failed on {} port", self.name);
+            }
             return Ok(());
         } else {
             // Calling deregister if not previously registered is undefined behavior so just
             // silently succeed in deregistration
             return Ok(());
         }
+    }
+    fn client_ip(&self) -> Option<IpAddr> {
+        if let Some(s) = &self.stream {
+            if let Ok(a) = s.peer_addr() {
+                return Some(a.ip());
+            }
+        }
+        return None;
     }
 }
 
@@ -327,6 +339,9 @@ pub trait ServerTcpPort: ServerPort {
     /// Start/stop polling for events on the connected client. Events will be registered on the
     /// given `registry` using the stored token from the [`bind`] function
     fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()>;
+
+    /// Get IP address of connected client
+    fn client_ip(&self) -> Option<IpAddr>;
 }
 
 // TODO: Trait for UDP server port functionality
@@ -378,6 +393,9 @@ impl ServerTcpPort for CommandPort {
     }
     fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()> {
         return self.tcp.poll_client(registry, interest);
+    }
+    fn client_ip(&self) -> Option<IpAddr> {
+        return self.tcp.client_ip();
     }
 }
 impl ServerPort for CommandPort {
@@ -450,6 +468,9 @@ impl ServerTcpPort for NetTablePort {
     fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()> {
         return self.tcp.poll_client(registry, interest);
     }
+    fn client_ip(&self) -> Option<IpAddr> {
+        return self.tcp.client_ip();
+    }
 }
 impl ServerPort for NetTablePort {
     fn read(&mut self) -> io::Result<Message> {
@@ -514,6 +535,9 @@ impl ServerTcpPort for LogPort {
     }
     fn poll_client(&mut self, registry: &Registry, interest: Option<Interest>) -> io::Result<()> {
         return self.tcp.poll_client(registry, interest);
+    }
+    fn client_ip(&self) -> Option<IpAddr> {
+        return self.tcp.client_ip();
     }
 }
 impl ServerPort for LogPort {

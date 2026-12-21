@@ -122,7 +122,6 @@ pub struct Server {
     state: State,
     poll: Poll,
     events: Events,
-    client_ip: Option<IpAddr>,
 
     // Port objects
     // TODO: Controller port
@@ -176,7 +175,6 @@ impl Server {
             state: State::Disconnected,
             poll: poll,
             events: Events::with_capacity(16),
-            client_ip: None,
             cmd_port: port_cmd,
             nt_port: port_nt,
             log_port: port_log,
@@ -186,10 +184,17 @@ impl Server {
     /// Get the IP address of the current client
     /// If a client is not fully connected with a completed handshake, None is returned
     pub fn client_ip(&self) -> Option<IpAddr> {
-        // TODO: rewrite this
         match self.state {
-            State::Connected => return self.client_ip,
-            _ => return None,
+            State::Disconnected => {
+                return None;
+            }
+            _ => {
+                return self.cmd_port.client_ip().or_else(|| {
+                    self.nt_port
+                        .client_ip()
+                        .or_else(|| self.log_port.client_ip().or_else(|| None))
+                });
+            }
         }
     }
 
@@ -257,34 +262,28 @@ impl Server {
                         Self::do_read(&mut self.cmd_port, &self.state, Self::handle_cmd_message)
                     }
                     Tokens::STREAM_CMD if interest == Interest::WRITABLE => {
-                        // TODO: Implement write
-                        None
+                        Self::do_write(&mut self.cmd_port, &self.state, self.poll.registry())
                     }
                     Tokens::STREAM_NT if interest == Interest::READABLE => {
                         Self::do_read(&mut self.nt_port, &self.state, Self::handle_nt_message)
                     }
                     Tokens::STREAM_NT if interest == Interest::WRITABLE => {
-                        // TODO: Implement write
-                        None
+                        Self::do_write(&mut self.nt_port, &self.state, self.poll.registry())
                     }
                     Tokens::STREAM_LOG if interest == Interest::WRITABLE => {
-                        // TODO: Implement write
-                        None
+                        Self::do_write(&mut self.log_port, &self.state, self.poll.registry())
                     }
                     Tokens::WBUF_CMD => {
-                        // TODO: Implement write
-                        None
+                        Self::do_write(&mut self.cmd_port, &self.state, self.poll.registry())
                     }
                     Tokens::WBUF_NT => {
-                        // TODO: Implement write
-                        None
+                        Self::do_write(&mut self.nt_port, &self.state, self.poll.registry())
                     }
                     Tokens::WBUF_LOG => {
-                        // TODO: Implement write
-                        None
+                        Self::do_write(&mut self.log_port, &self.state, self.poll.registry())
                     }
                     _ => {
-                        error!("Invalid token encountered");
+                        error!("BUG: Invalid token/interest pair encountered");
                         None
                     }
                 };
@@ -296,6 +295,19 @@ impl Server {
             }
         }
         return Ok(());
+    }
+
+    // Helper to wrap port poll settings with error handling
+    fn poll_client(port: &mut impl ServerTcpPort, registry: &Registry, interest: Option<Interest>) {
+        match port.poll_client(registry, interest) {
+            Ok(_) => {}
+            Err(_) => {
+                error!(
+                    "Failed to register {} client for polling. Server is probably dead.",
+                    port.name()
+                );
+            }
+        }
     }
 
     /// Accept clients on a specific port and handle accepted/rejected connections. Returns the new
@@ -350,7 +362,7 @@ impl Server {
 
     /// Read and handle messages from the given client
     fn do_read(
-        port: &mut impl ServerTcpPort,
+        port: &mut impl ServerPort,
         state: &State,
         handler: MessageHandler,
     ) -> Option<State> {
@@ -370,6 +382,34 @@ impl Server {
             }
         }
         return new_state;
+    }
+
+    fn do_write(
+        port: &mut impl ServerTcpPort,
+        state: &State,
+        registry: &Registry,
+    ) -> Option<State> {
+        match state {
+            State::Connected | State::Handshook => {
+                Self::poll_client(port, registry, Some(Interest::READABLE));
+                match port.flush_writes() {
+                    Ok(_) => return None,
+                    Err(e) => {
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            Self::poll_client(port, registry, Some(Interest::READABLE | Interest::WRITABLE));
+                            return None;
+                        } else {
+                            error!("Writing {} port failed. Connection lost.", port.name());
+                            return Some(State::Disconnected);
+                        }
+                    }
+                }
+            }
+            _ => {
+                error!("BUG: Tried to write in invalid server state. Server is probably dead.");
+                return None;
+            }
+        }
     }
 
     // =============================================================================================
@@ -400,7 +440,12 @@ impl Server {
                     warn!("Client sent unsupported versions during handshaking.");
                     PROTOCOL_INVALID
                 };
-                port.queue_write(&Message::Handshake(vec![version]));
+                match port.queue_write(&Message::Handshake(vec![version])) {
+                    Err(_) => {
+                        error!("Queue write on command port failed. Server is probably dead.");
+                    }
+                    _ => {}
+                }
                 if version != PROTOCOL_INVALID {
                     // Only transition state after successful handshake for two reasons
                     // 1. Avoids trying to respond to improper messages
@@ -429,19 +474,6 @@ impl Server {
     // =============================================================================================
     // State transitions
     // =============================================================================================
-
-    // Helper to wrap port poll settings with error handling
-    fn poll_client(port: &mut impl ServerTcpPort, registry: &Registry, interest: Option<Interest>) {
-        match port.poll_client(registry, interest) {
-            Ok(_) => {}
-            Err(_) => {
-                error!(
-                    "Failed to register {} client for polling. Server is probably dead.",
-                    port.name()
-                );
-            }
-        }
-    }
 
     fn change_state(&mut self, new_state: State) {
         match new_state {
@@ -499,4 +531,3 @@ impl Server {
         self.state = new_state;
     }
 }
-
