@@ -1,5 +1,5 @@
 use crate::protocol::{
-    CommandParser, HandshakeParser, Message, NetTableParser, ParseError, Parser,
+    CommandParser, HandshakeParser, Message, NetTableParser, ParseError, Parser, encode_message,
 };
 use log::{debug, error, info, warn};
 use mio::{
@@ -96,6 +96,10 @@ impl PortReader {
             }
         }
     }
+    fn reset(&mut self) {
+        self.start = 0;
+        self.end = 0;
+    }
 }
 
 // =================================================================================================
@@ -104,71 +108,33 @@ impl PortReader {
 // Internal (shared) TCP port functionality
 // =================================================================================================
 
-struct TcpPortInternal {
-    listener: TcpListener,        // TCP server
-    stream: Option<TcpStream>,    // Single connected client
-    stream_registered: bool,      // True if polling the client for events
-    name: &'static str,           // Human readable port name
-    reader: PortReader,           // Port reader and state
-    client_token: Token,          // Token for polling connected client
+struct PortWriter {
+    port_name: &'static str,
     wbuffer: Mutex<VecDeque<u8>>, // Store bytes pending writing
     waker: Waker,                 // Used to wake event loop
 }
-impl TcpPortInternal {
-    fn bind(
-        name: &'static str,
-        address: SocketAddr,
-        registry: &Registry,
-        listener_token: Token,
-        client_token: Token,
-        wbuf_token: Token,
-    ) -> io::Result<Self> {
-        let mut listener = TcpListener::bind(address)?;
+impl PortWriter {
+    pub fn new(port_name: &'static str, registry: &Registry, wbuf_token: Token) -> io::Result<Self> {
         let waker = Waker::new(registry, wbuf_token)?;
-        registry.register(&mut listener, listener_token, Interest::READABLE)?;
         return Ok(Self {
-            listener: listener,
-            stream: None,
-            stream_registered: false,
-            name: name,
-            reader: PortReader::new(name),
-            client_token: client_token,
+            port_name: port_name,
             wbuffer: Mutex::new(VecDeque::with_capacity(1024)),
             waker: waker,
         });
     }
-    fn read(&mut self, parser: &mut impl Parser) -> io::Result<Message> {
-        if let Some(s) = &mut self.stream {
-            return self.reader.read(s, parser);
-        }
-        error!(
-            "Attempted to read from {} port, but no client was connected",
-            self.name
-        );
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "No client is connected",
-        ));
-    }
     pub fn queue_write(&self, msg: &Message) -> io::Result<()> {
         let mut buf = self.wbuffer.lock().unwrap();
         self.waker.wake()?; // Wake first in case wake fails
-        // TODO: Use protocol encoders 
-        // TODO: buf.extend(data); // Write second (nothing can read while locked anyway)
+        let written = encode_message(&mut buf, msg);
+        debug!("Wrote {} bytes to {} port", written, self.port_name);
         return Ok(());
     }
-    pub fn flush_writes(&mut self) -> io::Result<()> {
-        let Some(stream) = &mut self.stream else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "No client connected",
-            ));
-        };
+    pub fn flush_writes(&mut self, sink: &mut impl Write) -> io::Result<()> {
         let mut buf = self.wbuffer.lock().unwrap();
         loop {
             let (slice1, slice2) = buf.as_slices(); // Ring buffer may be 1 or 2 contiguous slices
             let io_slices = [IoSlice::new(slice1), IoSlice::new(slice2)];
-            match stream.write_vectored(&io_slices) {
+            match sink.write_vectored(&io_slices) {
                 Ok(n) => {
                     buf.drain(..n); // Wrote n bytes. Remove from the buffer
                     if buf.is_empty() {
@@ -192,6 +158,73 @@ impl TcpPortInternal {
                 }
             }
         }
+    }
+    pub fn reset(&mut self) {
+        let mut buf = self.wbuffer.lock().unwrap();
+        buf.clear();
+    }
+}
+
+// =================================================================================================
+
+// =================================================================================================
+// Internal (shared) TCP port functionality
+// =================================================================================================
+
+struct TcpPortInternal {
+    listener: TcpListener,     // TCP server
+    stream: Option<TcpStream>, // Single connected client
+    stream_registered: bool,   // True if polling the client for events
+    name: &'static str,        // Human readable port name
+    reader: PortReader,        // Port reader and state
+    writer: PortWriter,        // Port writer and state
+    client_token: Token,       // Token for polling connected client
+}
+impl TcpPortInternal {
+    fn bind(
+        name: &'static str,
+        address: SocketAddr,
+        registry: &Registry,
+        listener_token: Token,
+        client_token: Token,
+        wbuf_token: Token,
+    ) -> io::Result<Self> {
+        let mut listener = TcpListener::bind(address)?;
+        registry.register(&mut listener, listener_token, Interest::READABLE)?;
+        return Ok(Self {
+            listener: listener,
+            stream: None,
+            stream_registered: false,
+            name: name,
+            reader: PortReader::new(name),
+            writer: PortWriter::new(name, registry, wbuf_token)?,
+            client_token: client_token,
+        });
+    }
+    fn read(&mut self, parser: &mut impl Parser) -> io::Result<Message> {
+        if let Some(s) = &mut self.stream {
+            return self.reader.read(s, parser);
+        }
+        error!(
+            "Attempted to read from {} port, but no client was connected",
+            self.name
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "No client is connected",
+        ));
+    }
+    fn queue_write(&mut self, msg: &Message) -> io::Result<()> {
+        return self.writer.queue_write(msg)
+    }
+    fn flush_writes(&mut self) -> io::Result<()> {
+        let Some(stream) = &mut self.stream else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "No client connected",
+            ));
+        };
+        return self.writer.flush_writes(stream);
     }
     fn accept_client(&mut self) -> io::Result<(Option<IpAddr>, Vec<IpAddr>)> {
         let mut accepted_ip = None;
@@ -297,7 +330,7 @@ pub trait ServerPort {
     fn reset_write_state(&mut self);
 
     /// Queue `data` to be written at the next write flush ([`flush_writes`])
-    fn queue_write(&self, msg: &Message) -> io::Result<()>;
+    fn queue_write(&mut self, msg: &Message) -> io::Result<()>;
 
     /// Flush any queued write data to the connected client now. This will return Ok if the buffer
     /// is fully drained or if there is not data to write (this function should ideally only be
@@ -412,13 +445,13 @@ impl ServerPort for CommandPort {
     fn reset_read_state(&mut self) {
         self.handshake_parser.reset();
         self.cmd_parser.reset();
+        self.tcp.reader.reset();
         self.handshake_done = false;
     }
     fn reset_write_state(&mut self) {
-        let mut buf = self.tcp.wbuffer.lock().unwrap();
-        buf.clear();
+        self.tcp.writer.reset();
     }
-    fn queue_write(&self, msg: &Message) -> io::Result<()> {
+    fn queue_write(&mut self, msg: &Message) -> io::Result<()> {
         return self.tcp.queue_write(msg);
     }
     fn flush_writes(&mut self) -> io::Result<()> {
@@ -481,12 +514,12 @@ impl ServerPort for NetTablePort {
     }
     fn reset_read_state(&mut self) {
         self.nt_parser.reset();
+        self.tcp.reader.reset();
     }
     fn reset_write_state(&mut self) {
-        let mut buf = self.tcp.wbuffer.lock().unwrap();
-        buf.clear();
+        self.tcp.writer.reset();
     }
-    fn queue_write(&self, msg: &Message) -> io::Result<()> {
+    fn queue_write(&mut self, msg: &Message) -> io::Result<()> {
         return self.tcp.queue_write(msg);
     }
     fn flush_writes(&mut self) -> io::Result<()> {
@@ -549,12 +582,12 @@ impl ServerPort for LogPort {
     }
     fn reset_read_state(&mut self) {
         self.log_parser.reset();
+        self.tcp.reader.reset();
     }
     fn reset_write_state(&mut self) {
-        let mut buf = self.tcp.wbuffer.lock().unwrap();
-        buf.clear();
+        self.tcp.writer.reset();
     }
-    fn queue_write(&self, msg: &Message) -> io::Result<()> {
+    fn queue_write(&mut self, msg: &Message) -> io::Result<()> {
         return self.tcp.queue_write(msg);
     }
     fn flush_writes(&mut self) -> io::Result<()> {

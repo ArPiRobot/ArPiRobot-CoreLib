@@ -107,7 +107,7 @@
 //!
 //! TODO: Finish this section
 
-use std::marker::PhantomData;
+use std::{collections::VecDeque, io, marker::PhantomData};
 
 use cobs::{CobsDecoderOwned, CobsEncoder};
 
@@ -140,6 +140,26 @@ pub trait Parser {
     // for a command parser (and swapped back later)
     fn parse(&mut self, b: &u8) -> Result<Message, ParseError>;
     fn reset(&mut self);
+}
+
+/// Encoder for all message types
+/// Writes the message `msg` enocded into the given `dest` buffer and returns the number of written
+/// bytes
+pub fn encode_message(dest: &mut VecDeque<u8>, msg: &Message) -> usize {
+    match msg {
+        Message::NoMessage => {
+            return 0;
+        },
+        Message::Handshake(versions) => {
+            // NOTE: Handshakes are special case and are not framed. See protocol description at top
+            // of this file.
+            return encode_handshake(dest, versions);
+        }
+        _ => {
+            // TODO: Implement serialization of data structures then framing of messages
+            return 0;
+        }
+    }
 }
 
 // =================================================================================================
@@ -223,6 +243,29 @@ impl Parser for HandshakeParser {
         self.count = 0;
         self.versions.clear();
     }
+}
+
+
+// HANDSHAKE ENCODING MUST NEVER CHANGE TO ENSURE HANDHSAKES ARE POSSIBLE BETWEEN ANY
+// SERVER / CLIENT VERSION PAIRING
+fn encode_handshake(dest: &mut VecDeque<u8>, versions: &Vec<u32>) -> usize {
+    // Ensure the sequence ends with PROTOCOL_INVALID
+    let invalid_version = vec![PROTOCOL_INVALID];
+    let all_versions: &mut dyn Iterator<Item = &u32> = if versions.last() != Some(&PROTOCOL_INVALID) {
+        // Append PROTOCOL_IVNALID to the end
+        &mut versions.iter().chain(&invalid_version)
+    } else {
+        // Already has PROTOCOL_INVALID on the end
+        &mut versions.iter()
+    };
+    
+    // Write each version into the buffer
+    let mut written: usize = 0;
+    for version in all_versions {
+        dest.extend(version.to_le_bytes());
+        written += 4;
+    }
+    return written;
 }
 
 // =================================================================================================
@@ -312,7 +355,7 @@ enum FrameCreateError {
 /// Returns:
 ///     The max possible frame lenth after CRC, delimiters, and COBS encoding
 ///     In other words, the size `outframe` needs to be when passed to `create_frame`
-fn calc_max_frame_len(msg_len: usize) -> usize {
+const fn calc_max_frame_len(msg_len: usize) -> usize {
     return FRAME_DELIM_COUNT + cobs::max_encoding_length(msg_len + CRC_LEN);
 }
 
