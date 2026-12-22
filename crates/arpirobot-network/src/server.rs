@@ -415,13 +415,16 @@ impl Server {
         // otherwise it may not fire again
         loop {
             match port.read() {
-                Ok(Message::NoMessage) => break,
                 Ok(m) => new_state = handler(port, state, callbacks, &m),
-                Err(_) => {
-                    // NOTE: Debug message here because the port's read() function should have
-                    // already logged a more detailed error message
-                    debug!("Reading {} port failed. Connection lost.", port.name());
-                    new_state = Some(State::Disconnected);
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    } else {
+                        // NOTE: Debug message here because the port's read() function should have
+                        // already logged a more detailed error message
+                        debug!("Reading {} port failed. Connection lost.", port.name());
+                        new_state = Some(State::Disconnected);
+                    }
                 }
             }
         }

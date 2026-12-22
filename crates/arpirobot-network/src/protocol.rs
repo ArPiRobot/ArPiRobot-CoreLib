@@ -123,9 +123,6 @@ pub enum Message {
     // HANDSHAKE MESSAGE TYPE MUST NEVER CHANGE
     Handshake(Vec<u32>),
 
-    // No message is available
-    NoMessage,
-
     // Other message types can change (but protocol version must increment)
     Command(Command),
     NtPair(NtPair),
@@ -138,7 +135,7 @@ pub trait Parser {
     // things using the trait to "transparently" swap out parsers at runtime
     // This is really only useful for the command port where a handshake parser would be swapped out
     // for a command parser (and swapped back later)
-    fn parse(&mut self, b: &u8) -> Result<Message, ParseError>;
+    fn parse(&mut self, b: &u8) -> Result<Option<Message>, ParseError>;
     fn reset(&mut self);
 }
 
@@ -147,9 +144,6 @@ pub trait Parser {
 /// bytes
 pub fn encode_message(dest: &mut VecDeque<u8>, msg: &Message) -> usize {
     match msg {
-        Message::NoMessage => {
-            return 0;
-        },
         Message::Handshake(versions) => {
             // NOTE: Handshakes are special case and are not framed. See protocol description at top
             // of this file.
@@ -223,19 +217,19 @@ impl Parser for HandshakeParser {
     ///     A vector of supported versions when the handshake message is fully received
     ///     None until a full handshake message has been parsed
     ///     NOTE: Once this returns a vector, the caller must call reset() before reuse
-    fn parse(&mut self, b: &u8) -> Result<Message, ParseError> {
+    fn parse(&mut self, b: &u8) -> Result<Option<Message>, ParseError> {
         self.buf[self.count] = *b;
         self.count += 1;
         if self.count == 4 {
             let v = u32::from_le_bytes(self.buf);
             if v == PROTOCOL_INVALID {
-                return Ok(Message::Handshake(self.versions.clone()));
+                return Ok(Some(Message::Handshake(self.versions.clone())));
             } else {
                 self.versions.push(v);
             }
             self.count = 0;
         }
-        return Ok(Message::NoMessage);
+        return Ok(None);
     }
 
     /// Reset the parser to parse a fresh handshake
@@ -478,10 +472,10 @@ impl CommandParser {
     }
 }
 impl Parser for CommandParser {
-    fn parse(&mut self, b: &u8) -> Result<Message, ParseError> {
+    fn parse(&mut self, b: &u8) -> Result<Option<Message>, ParseError> {
         match self.p.parse(b) {
-            Ok(None) => return Ok(Message::NoMessage),
-            Ok(Some(c)) => return Ok(Message::Command(c)),
+            Ok(None) => return Ok(None),
+            Ok(Some(c)) => return Ok(Some(Message::Command(c))),
             Err(e) => return Err(e),
         }
     }
@@ -520,10 +514,10 @@ impl NetTableParser {
     }
 }
 impl Parser for NetTableParser {
-    fn parse(&mut self, b: &u8) -> Result<Message, ParseError> {
+    fn parse(&mut self, b: &u8) -> Result<Option<Message>, ParseError> {
         match self.p.parse(b) {
-            Ok(None) => return Ok(Message::NoMessage),
-            Ok(Some(n)) => return Ok(Message::NtPair(n)),
+            Ok(None) => return Ok(None),
+            Ok(Some(n)) => return Ok(Some(Message::NtPair(n))),
             Err(e) => return Err(e),
         }
     }
@@ -557,10 +551,10 @@ impl LogParser {
     }
 }
 impl Parser for LogParser {
-    fn parse(&mut self, b: &u8) -> Result<Message, ParseError> {
+    fn parse(&mut self, b: &u8) -> Result<Option<Message>, ParseError> {
         match self.p.parse(b) {
-            Ok(None) => return Ok(Message::NoMessage),
-            Ok(Some(l)) => return Ok(Message::LogEntry(l)),
+            Ok(None) => return Ok(None),
+            Ok(Some(l)) => return Ok(Some(Message::LogEntry(l))),
             Err(e) => return Err(e),
         }
     }

@@ -38,7 +38,7 @@ impl PortReader {
     fn read(&mut self, source: &mut impl Read, parser: &mut impl Parser) -> io::Result<Message> {
         // Read until there is no more data (requirement for mio event polling to work) or we get
         // a message (in which case the caller is responsible for calling until there is not more
-        // data to be read ([`Message::NoMessage`])
+        // data to be read (WouldBlock error)
         loop {
             if self.start != self.end {
                 // Chunk is empty (nothing left from a previous read). Read more data now
@@ -58,7 +58,7 @@ impl PortReader {
                     Err(e) => {
                         match e.kind() {
                             // No more data to read
-                            io::ErrorKind::WouldBlock => return Ok(Message::NoMessage),
+                            io::ErrorKind::WouldBlock => return Err(e),
 
                             // Syscall interrupted, call again
                             io::ErrorKind::Interrupted => {}
@@ -80,8 +80,8 @@ impl PortReader {
                     let m = parser.parse(&self.data[self.start]);
                     self.start += 1;
                     match m {
-                        Ok(Message::NoMessage) => {} // No message yet. Keep parsing
-                        Ok(m) => return Ok(m),       // Got a message
+                        Ok(None) => {} // No message yet. Keep parsing
+                        Ok(Some(m)) => return Ok(m),       // Got a message
                         Err(ParseError::MessageTooLongError) => {
                             warn!("{} client sent a message that was too long", self.port_name);
                         }
