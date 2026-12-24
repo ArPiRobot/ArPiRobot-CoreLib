@@ -70,7 +70,9 @@
 //!     - Data queued to be written to each client will be written
 
 use crate::protocol::{Message, PROTOCOL_INVALID, PROTOCOL_VERSION};
-use crate::server_ports::{CommandPort, LogPort, NetTablePort, ServerPort, ServerTcpPort};
+use crate::server_ports::{
+    CommandPort, ControllerPort, LogPort, NetTablePort, ServerPort, ServerTcpPort, ServerUdpPort,
+};
 use crate::{Command, LogEntry, NtPair};
 use log::{debug, error, info, warn};
 use mio::{Events, Interest, Poll, Registry, Token};
@@ -99,7 +101,7 @@ enum State {
 struct Tokens;
 impl Tokens {
     // Server tokens
-    pub const LISTENER_CTRL: Token = Token(0);
+    pub const LISTENER_CTRLR: Token = Token(0);
     pub const LISTENER_CMD: Token = Token(1);
     pub const LISTENER_NT: Token = Token(2);
     pub const LISTENER_LOG: Token = Token(3);
@@ -110,9 +112,10 @@ impl Tokens {
     pub const STREAM_LOG: Token = Token(6);
 
     // Write buffer tokens
-    pub const WBUF_CMD: Token = Token(7);
-    pub const WBUF_NT: Token = Token(8);
-    pub const WBUF_LOG: Token = Token(9);
+    pub const WBUF_CTRLR: Token = Token(7);
+    pub const WBUF_CMD: Token = Token(8);
+    pub const WBUF_NT: Token = Token(9);
+    pub const WBUF_LOG: Token = Token(10);
 }
 
 type CommandCallback = Box<dyn FnMut(&Command)>;
@@ -134,7 +137,7 @@ pub struct Server {
     events: Events,
 
     // Port objects
-    // TODO: Controller port
+    ctrlr_port: ControllerPort,
     cmd_port: CommandPort,
     nt_port: NetTablePort,
     log_port: LogPort,
@@ -145,18 +148,24 @@ pub struct Server {
 impl Server {
     /// Create a new server instance
     /// Arguments:
-    /// - ctrl_addr: Address to listen on for controller UDP datagrams
+    /// - ctrlr_addr: Address to listen on for controller UDP datagrams
     /// - cmd_addr:  Address to listen on for command TCP connections
     /// - nt_addr:   Address to listen on for net table TCP connections
     /// - log_addr:  Address to listen on for log TCP connections
     pub fn bind(
-        ctrl_addr: SocketAddr,
+        ctrlr_addr: SocketAddr,
         cmd_addr: SocketAddr,
         nt_addr: SocketAddr,
         log_addr: SocketAddr,
     ) -> io::Result<Self> {
         let poll = Poll::new()?;
-        // TODO: Controller port
+        let port_ctrlr = ControllerPort::bind(
+            "controller",
+            ctrlr_addr,
+            poll.registry(),
+            Tokens::LISTENER_CTRLR,
+            Tokens::WBUF_CTRLR,
+        )?;
         let port_cmd = CommandPort::bind(
             "command",
             cmd_addr,
@@ -188,6 +197,7 @@ impl Server {
             state: State::Disconnected,
             poll: poll,
             events: Events::with_capacity(16),
+            ctrlr_port: port_ctrlr,
             cmd_port: port_cmd,
             nt_port: port_nt,
             log_port: port_log,
@@ -341,12 +351,12 @@ impl Server {
     }
 
     // Helper to wrap port poll settings with error handling
-    fn poll_client(port: &mut impl ServerTcpPort, registry: &Registry, interest: Option<Interest>) {
-        match port.poll_client(registry, interest) {
+    fn poll(port: &mut impl ServerPort, registry: &Registry, interest: Option<Interest>) {
+        match port.poll(registry, interest) {
             Ok(_) => {}
             Err(_) => {
                 error!(
-                    "Failed to register {} client for polling. Server is probably dead.",
+                    "Failed to register polling on {} port. Server is probably dead.",
                     port.name()
                 );
             }
@@ -438,12 +448,12 @@ impl Server {
     ) -> Option<State> {
         match state {
             State::Connected | State::Handshook => {
-                Self::poll_client(port, registry, Some(Interest::READABLE));
+                Self::poll(port, registry, Some(Interest::READABLE));
                 match port.flush_writes() {
                     Ok(_) => return None,
                     Err(e) => {
                         if e.kind() == io::ErrorKind::WouldBlock {
-                            Self::poll_client(
+                            Self::poll(
                                 port,
                                 registry,
                                 Some(Interest::READABLE | Interest::WRITABLE),
@@ -552,6 +562,7 @@ impl Server {
         match new_state {
             State::Disconnected => {
                 debug!("Starting transition to Disconnected state.");
+                self.ctrlr_port.disconnect();
                 self.cmd_port.drop_client(Some(self.poll.registry()));
                 self.nt_port.drop_client(Some(self.poll.registry()));
                 self.log_port.drop_client(Some(self.poll.registry()));
@@ -576,7 +587,7 @@ impl Server {
             }
             State::Connected => {
                 debug!("Starting transition to Connected state.");
-                Self::poll_client(
+                Self::poll(
                     &mut self.cmd_port,
                     &self.poll.registry(),
                     Some(Interest::READABLE),
@@ -586,18 +597,27 @@ impl Server {
             State::Handshook => {
                 debug!("Starting transition to Handshook state.");
                 info!("Handshake with client completed.");
-                Self::poll_client(
+                if let Some(cip) = self.client_ip() {
+                    self.ctrlr_port.connect_partial(&cip);
+                } else {
+                    error!("BUG: Missing client IP when transitioning into handshook state. Server is probably dead.");
+                }
+                Self::poll(
+                    &mut self.ctrlr_port,
+                    self.poll.registry(),
+                    Some(Interest::READABLE),
+                );
+                Self::poll(
                     &mut self.cmd_port,
                     &self.poll.registry(),
                     Some(Interest::READABLE),
                 );
-                Self::poll_client(
+                Self::poll(
                     &mut self.nt_port,
                     &self.poll.registry(),
                     Some(Interest::READABLE),
                 );
                 // NOTE: No need to poll log port as it is only used to write from server to client
-                // TODO: Start polling UDP port
                 debug!("Server in Handshook state");
             }
         }

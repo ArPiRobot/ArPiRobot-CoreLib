@@ -124,6 +124,7 @@ pub enum Message {
     Handshake(Vec<u32>),
 
     // Other message types can change (but protocol version must increment)
+    ControllerData(ControllerData),
     Command(Command),
     NtPair(NtPair),
     LogEntry(LogEntry),
@@ -447,7 +448,43 @@ impl<MessageType> InternalCommonParser<MessageType> {
 
 // =================================================================================================
 
-// TODO: Controller messages
+// =================================================================================================
+// Controller Port Messages
+// =================================================================================================
+
+/// Controller state message
+// TODO: Make sure this can be serialized efficeintly (eg the vec<bool>)
+pub struct ControllerData {
+    num: u8,
+    axes: Vec<u16>,
+    buttons: Vec<bool>,
+    dpads: Vec<u8>,
+}
+
+pub struct ControllerParser {
+    p: InternalCommonParser<ControllerData>,
+}
+impl ControllerParser {
+    pub fn new() -> Self {
+        return Self {
+            p: InternalCommonParser::new(),
+        };
+    }
+}
+impl Parser for ControllerParser {
+    fn parse(&mut self, b: &u8) -> Result<Option<Message>, ParseError> {
+        match self.p.parse(b) {
+            Ok(None) => return Ok(None),
+            Ok(Some(c)) => return Ok(Some(Message::ControllerData(c))),
+            Err(e) => return Err(e),
+        }
+    }
+    fn reset(&mut self) {
+        self.p.reset();
+    }
+}
+
+// =================================================================================================
 
 // =================================================================================================
 // Command Port Messages
