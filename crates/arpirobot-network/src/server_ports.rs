@@ -11,6 +11,7 @@ use mio::{
     Interest, Registry, Token, Waker,
     net::{TcpListener, TcpStream, UdpSocket},
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     io::{IoSlice, Read, Write},
@@ -99,7 +100,7 @@ impl<MsgType: Parse> PortReader<MsgType> {
                         Err(ParseError::MessageIntegrityError) => {
                             debug!("Received corrupted message on {} port", self.port_name);
                         }
-                        Err(ParseError::MessageInvalidError) => {
+                        Err(ParseError::DeserializeError(_)) => {
                             debug!("Failed to deserialize message on {} port", self.port_name);
                         }
                     }
@@ -159,6 +160,9 @@ impl<MsgType: Encode> PortWriter<MsgType> {
                             io::ErrorKind::WriteZero,
                             "Failed to create data frame because a buffer was too small",
                         ));
+                    },
+                    EncodeError::SerializeError(_) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "Serialize failed"));
                     }
                 }
             }
@@ -645,7 +649,7 @@ pub enum CHDecoder {
 }
 
 /// Command port needs to work with either command or handshake message types
-#[derive(Eq, PartialEq, Debug, Clone)]
+#[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub enum CHWrapper {
     Command(Command),
     Handshake(Handshake),

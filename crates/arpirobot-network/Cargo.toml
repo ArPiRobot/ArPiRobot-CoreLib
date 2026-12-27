@@ -8,6 +8,19 @@ mio = { version = "1.0", features = ["os-poll", "net"] }
 log = "0.4.34"
 cobs = "0.5.1"
 
+# ----------------------------------------------------
+# START LIBRARIES IMPACTING PROTOCOL_VERSION CHANGES
+# ----------------------------------------------------
+# If these library versions change and are not backwards compatible the protocol version will need to change
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1.1", features = ["use-std"] }
+serde_bytes = "0.11"
+bitvec = { version = "1", features = ["serde"] }
+strum = { version = "0.28.0", features = ["derive"] }
+# ----------------------------------------------------
+# END LIBRARIES IMPACTING PROTOCOL_VERSION CHANGES
+# ----------------------------------------------------
+
 [dev-dependencies]
 rand = "0.10.5"
 
