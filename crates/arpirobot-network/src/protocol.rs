@@ -108,7 +108,12 @@
 //! TODO: Finish this section
 
 use core::fmt;
-use std::{cell::RefCell, collections::VecDeque, error::Error, marker::PhantomData, ops::{Deref, DerefMut}};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    error::Error,
+    ops::{Deref, DerefMut},
+};
 
 use cobs::{CobsDecoderOwned, CobsEncoder};
 
@@ -143,10 +148,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Maximum message (**not** frame or frame content) length
 /// If this is changed, `PROTOCOL_VERSION` should be incremented
-const MAX_MSG_LEN: usize = 4096;
+pub const MAX_MSG_LEN: usize = 4096;
 
 /// Number of CRC bytes
-const CRC_LEN: usize = 2;
+pub const CRC_LEN: usize = 2;
 
 /// Calculate the CCITT-FALSE CRC of the given data
 /// Parameters:
@@ -194,16 +199,13 @@ impl fmt::Display for ParseError {
 }
 impl Error for ParseError {}
 
-/// Shared behavior for parsers
-pub trait Parser {
-    type MessageType;
+/// Shared behavior for parsing messages
+pub trait Parse {
+    type DecoderType;
 
-    // NOTE: All parsers return Message instead if typing the trait to allow
-    // things using the trait to "transparently" swap out parsers at runtime
-    // This is really only useful for the command port where a handshake parser would be swapped out
-    // for a command parser (and swapped back later)
-    fn parse(&mut self, b: &u8) -> Result<Option<Self::MessageType>, ParseError>;
-    fn reset(&mut self);
+    fn parse(dec: &mut Self::DecoderType, b: &u8) -> Result<Option<Self>, ParseError> where Self: Sized;
+
+    fn reset(dec: &mut Self::DecoderType);
 }
 
 /// Parse data received as a possible message frame and decode the messages
@@ -214,13 +216,13 @@ pub trait Parser {
 ///     true if a complete and valid (passing CRC check) message is available in the decoder's
 ///     buffer.
 ///     false otherwise
-fn parse_frame_byte(dec: &mut CobsDecoderOwned, b: &u8) -> Result<bool, ParseError> {
+fn parse_frame_byte(dec: &mut CobsDecoderOwned, b: &u8) -> Result<usize, ParseError> {
     // TODO: Handle message frame too long
     // xor would be required if FRAME_DELIM were not 0x00. Implement to support that.
     // The compiler will optimize this away if FRAME_DELIM is a constant 0x00
     match dec.feed(b ^ FRAME_DELIM) {
-        Ok(None) => return Ok(false), // Not a complete message
-        Err(cobs::DecodeError::EmptyFrame) => return Ok(false), // Ignore empty messages
+        Ok(None) => return Ok(0), // Not a complete message
+        Err(cobs::DecodeError::EmptyFrame) => return Ok(0), // Ignore empty messages
         Err(cobs::DecodeError::InvalidFrame { .. }) => {
             return Err(ParseError::MessageIntegrityError);
         }
@@ -238,13 +240,12 @@ fn parse_frame_byte(dec: &mut CobsDecoderOwned, b: &u8) -> Result<bool, ParseErr
                 // CRC check failed
                 return Err(ParseError::MessageIntegrityError);
             }
-            return Ok(true);
+            return Ok(data.len() - CRC_LEN);
         }
     }
 }
 
 // =================================================================================================
-
 
 // =================================================================================================
 // Shared encoder functionality
@@ -291,7 +292,9 @@ impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EncodeError::MessageTooLongError => write!(f, "Message longer than maximum allowed"),
-            EncodeError::DestBufTooSmallError => write!(f, "Output buffer smaller than the frame being created."),
+            EncodeError::DestBufTooSmallError => {
+                write!(f, "Output buffer smaller than the frame being created.")
+            }
         }
     }
 }
@@ -350,78 +353,63 @@ pub fn create_frame(outframe: &mut [u8], inmsg: &[u8]) -> Result<usize, EncodeEr
 // =================================================================================================
 
 // =================================================================================================
-// # Handshaking
+// # Generic messages
+// =================================================================================================
+
+/// Trait for messages. Currently just exists to define that messages must implement both encode and
+/// parse traits. Adds no additional functionality
+pub trait Message: Encode + Parse {}
+
+// =================================================================================================
+
+// =================================================================================================
+// # Handshake messages
 // =================================================================================================
 
 /// Wrap the vec in a custom type so custom traits can be implemented on it
 #[derive(Debug)]
 pub struct Handshake(pub Vec<u32>);
+
 impl Deref for Handshake {
     type Target = Vec<u32>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
+
 impl DerefMut for Handshake {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
-/// Parser to parse handshake message data into a set of versions
-pub struct HandshakeParser {
-    /// Holds bytes of each 32-bit integer during decoding
-    buf: [u8; 4],
+impl Parse for Handshake {
+    type DecoderType = Vec<u8>;
 
-    /// Tracks how many bytes are in `buf`
-    count: usize,
-
-    /// Holds versions read so far
-    versions: Handshake,
-}
-
-impl HandshakeParser {
-    pub fn new() -> Self {
-        return Self {
-            buf: [0u8; 4],
-            count: 0,
-
-            // It is not expected that client / server will ever support multiple protocol versions
-            // So only allocate space for one version in this vector. But if that were to change in
-            // the future this could grow on demand
-            versions: Handshake(Vec::with_capacity(1)),
-        };
-    }
-}
-
-impl Parser for HandshakeParser {
-    type MessageType = Handshake;
-    /// Parses a byte as part of a handshake
-    /// Parameters:
-    ///     b: The received byte
-    /// Returns:
-    ///     A vector of supported versions when the handshake message is fully received
-    ///     None until a full handshake message has been parsed
-    ///     NOTE: Once this returns a vector, the caller must call reset() before reuse
-    fn parse(&mut self, b: &u8) -> Result<Option<Handshake>, ParseError> {
-        self.buf[self.count] = *b;
-        self.count += 1;
-        if self.count == 4 {
-            let v = u32::from_le_bytes(self.buf);
-            if v == PROTOCOL_INVALID {
-                return Ok(Some(Handshake(self.versions.clone())));
-            } else {
-                self.versions.push(v);
+    // HANDSHAKE ENCODING MUST NEVER CHANGE TO ENSURE HANDSHAKES ARE POSSIBLE BETWEEN ANY
+    // SERVER / CLIENT VERSION PAIRING
+    fn parse(dec: &mut Vec<u8>, b: &u8) -> Result<Option<Self>, ParseError> {
+        dec.push(*b);
+        if dec.len() > 0 && dec.len() % 4 == 0 {
+            let Some(last_num) = dec.last_chunk::<4>().copied().map(u32::from_le_bytes) else {
+                unreachable!("Length already checked to be at least 4");
+            };
+            if last_num == PROTOCOL_INVALID {
+                // Got PROTOCOL_INVALID. This is the end of the handshake
+                // Convert all received values into u32 vector of versions received
+                let mut versions: Vec<u32> = Vec::with_capacity(dec.len() / 4);
+                let (chunks, _) = dec.as_chunks::<4>();
+                for &chunk in chunks {
+                    versions.push(u32::from_le_bytes(chunk));
+                }
+                return Ok(Some(Handshake(versions)));
             }
-            self.count = 0;
         }
         return Ok(None);
     }
 
-    /// Reset the parser to parse a fresh handshake
-    fn reset(&mut self) {
-        self.count = 0;
-        self.versions.clear();
+    fn reset(dec: &mut Self::DecoderType) {
+        dec.clear();
     }
 }
 
@@ -450,47 +438,7 @@ impl Encode for Handshake {
     }
 }
 
-
-// =================================================================================================
-// Shared COBS-based parser logic
-// =================================================================================================
-
-// Aside from handshake parser, the behavior is largely the same for each other parser
-struct InternalCommonParser<MessageType> {
-    dec: CobsDecoderOwned,
-
-    // The MessageType will be used when deserialization is implemented
-    // Placeholder for now so it doesn't look unused
-    _placeholder: PhantomData<MessageType>,
-}
-impl<MessageType> InternalCommonParser<MessageType> {
-    pub fn new() -> Self {
-        return Self {
-            dec: CobsDecoderOwned::new(MAX_MSG_LEN + 2), // 2 byte CRC
-            _placeholder: PhantomData,
-        };
-    }
-    fn parse(&mut self, b: &u8) -> Result<Option<MessageType>, ParseError> {
-        match parse_frame_byte(&mut self.dec, b) {
-            Ok(true) => {
-                // The decoder contains a decoded message (w/ valid crc)
-                let msg = &self.dec.dest()[1..];
-                // TODO: Deserialize into MessageType
-                self.dec.reset();
-                // TODO: Return the deserialized message here instead
-                return Err(ParseError::MessageInvalidError);
-            }
-            Ok(false) => {
-                // No error yet, but no message is fully received either
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    fn reset(&mut self) {
-        self.dec.reset();
-    }
-}
+impl Message for Handshake {}
 
 // =================================================================================================
 
@@ -499,13 +447,14 @@ impl<MessageType> InternalCommonParser<MessageType> {
 // =================================================================================================
 
 /// Controller state message
-// TODO: Make sure this can be serialized efficeintly (eg the vec<bool>)
+// TODO: Make sure this can be serialized efficiently (eg the vec<bool>)
 pub struct ControllerData {
     num: u8,
     axes: Vec<u16>,
     buttons: Vec<bool>,
     dpads: Vec<u8>,
 }
+
 impl Clone for ControllerData {
     fn clone(&self) -> Self {
         Self {
@@ -517,27 +466,29 @@ impl Clone for ControllerData {
     }
 }
 
-pub struct ControllerParser {
-    p: InternalCommonParser<ControllerData>,
-}
-impl ControllerParser {
-    pub fn new() -> Self {
-        return Self {
-            p: InternalCommonParser::new(),
-        };
-    }
-}
-impl Parser for ControllerParser {
-    type MessageType = ControllerData;
-    fn parse(&mut self, b: &u8) -> Result<Option<ControllerData>, ParseError> {
-        match self.p.parse(b) {
-            Ok(None) => return Ok(None),
-            Ok(Some(c)) => return Ok(Some(c)),
+impl Parse for ControllerData {
+    type DecoderType = CobsDecoderOwned;
+
+    fn parse(dec: &mut CobsDecoderOwned, b: &u8) -> Result<Option<Self>, ParseError> {
+        match parse_frame_byte(dec, b) {
+            Ok(0) => {
+                // No error yet, but no message is fully received either
+                return Ok(None);
+            }
+            Ok(n) => {
+                // The decoder contains a decoded message (w/ valid crc)
+                let _msg = &dec.dest()[0..n];
+                // TODO: Deserialize into message
+                dec.reset();
+                // TODO: Return the deserialized message here instead
+                return Err(ParseError::MessageInvalidError);
+            }
             Err(e) => return Err(e),
         }
     }
-    fn reset(&mut self) {
-        self.p.reset();
+
+    fn reset(dec: &mut Self::DecoderType) {
+        dec.reset();
     }
 }
 
@@ -547,6 +498,8 @@ impl Encode for ControllerData {
         panic!("Not yet implemented");
     }
 }
+
+impl Message for ControllerData {}
 
 // =================================================================================================
 
@@ -562,27 +515,29 @@ pub enum Command {
     NetTableSync,
 }
 
-pub struct CommandParser {
-    p: InternalCommonParser<Command>,
-}
-impl CommandParser {
-    pub fn new() -> Self {
-        return Self {
-            p: InternalCommonParser::new(),
-        };
-    }
-}
-impl Parser for CommandParser {
-    type MessageType = Command;
-    fn parse(&mut self, b: &u8) -> Result<Option<Command>, ParseError> {
-        match self.p.parse(b) {
-            Ok(None) => return Ok(None),
-            Ok(Some(c)) => return Ok(Some(c)),
+impl Parse for Command {
+    type DecoderType = CobsDecoderOwned;
+
+    fn parse(dec: &mut CobsDecoderOwned, b: &u8) -> Result<Option<Self>, ParseError> {
+        match parse_frame_byte(dec, b) {
+            Ok(0) => {
+                // No error yet, but no message is fully received either
+                return Ok(None);
+            }
+            Ok(n) => {
+                // The decoder contains a decoded message (w/ valid crc)
+                let _msg = &dec.dest()[0..n];
+                // TODO: Deserialize into message
+                dec.reset();
+                // TODO: Return the deserialized message here instead
+                return Err(ParseError::MessageInvalidError);
+            }
             Err(e) => return Err(e),
         }
     }
-    fn reset(&mut self) {
-        self.p.reset();
+
+    fn reset(dec: &mut Self::DecoderType) {
+        dec.reset();
     }
 }
 
@@ -592,6 +547,8 @@ impl Encode for Command {
         panic!("Not yet implemented");
     }
 }
+
+impl Message for Command {}
 
 // =================================================================================================
 
@@ -612,27 +569,29 @@ pub struct NtPair {
     value: NtValue,
 }
 
-pub struct NetTableParser {
-    p: InternalCommonParser<NtPair>,
-}
-impl NetTableParser {
-    pub fn new() -> Self {
-        return Self {
-            p: InternalCommonParser::new(),
-        };
-    }
-}
-impl Parser for NetTableParser {
-    type MessageType = NtPair;
-    fn parse(&mut self, b: &u8) -> Result<Option<NtPair>, ParseError> {
-        match self.p.parse(b) {
-            Ok(None) => return Ok(None),
-            Ok(Some(n)) => return Ok(Some(n)),
+impl Parse for NtPair {
+    type DecoderType = CobsDecoderOwned;
+
+    fn parse(dec: &mut CobsDecoderOwned, b: &u8) -> Result<Option<Self>, ParseError> {
+        match parse_frame_byte(dec, b) {
+            Ok(0) => {
+                // No error yet, but no message is fully received either
+                return Ok(None);
+            }
+            Ok(n) => {
+                // The decoder contains a decoded message (w/ valid crc)
+                let _msg = &dec.dest()[0..n];
+                // TODO: Deserialize into message
+                dec.reset();
+                // TODO: Return the deserialized message here instead
+                return Err(ParseError::MessageInvalidError);
+            }
             Err(e) => return Err(e),
         }
     }
-    fn reset(&mut self) {
-        self.p.reset();
+
+    fn reset(dec: &mut Self::DecoderType) {
+        dec.reset();
     }
 }
 
@@ -642,6 +601,8 @@ impl Encode for NtPair {
         panic!("Not yet implemented");
     }
 }
+
+impl Message for NtPair {}
 
 // =================================================================================================
 
@@ -657,27 +618,29 @@ pub struct LogEntry {
     message: String,
 }
 
-pub struct LogParser {
-    p: InternalCommonParser<LogEntry>,
-}
-impl LogParser {
-    pub fn new() -> Self {
-        return Self {
-            p: InternalCommonParser::new(),
-        };
-    }
-}
-impl Parser for LogParser {
-    type MessageType = LogEntry;
-    fn parse(&mut self, b: &u8) -> Result<Option<LogEntry>, ParseError> {
-        match self.p.parse(b) {
-            Ok(None) => return Ok(None),
-            Ok(Some(l)) => return Ok(Some(l)),
+impl Parse for LogEntry {
+    type DecoderType = CobsDecoderOwned;
+
+    fn parse(dec: &mut CobsDecoderOwned, b: &u8) -> Result<Option<Self>, ParseError> {
+        match parse_frame_byte(dec, b) {
+            Ok(0) => {
+                // No error yet, but no message is fully received either
+                return Ok(None);
+            }
+            Ok(n) => {
+                // The decoder contains a decoded message (w/ valid crc)
+                let _msg = &dec.dest()[0..n];
+                // TODO: Deserialize into message
+                dec.reset();
+                // TODO: Return the deserialized message here instead
+                return Err(ParseError::MessageInvalidError);
+            }
             Err(e) => return Err(e),
         }
     }
-    fn reset(&mut self) {
-        self.p.reset();
+
+    fn reset(dec: &mut Self::DecoderType) {
+        dec.reset();
     }
 }
 
@@ -688,50 +651,67 @@ impl Encode for LogEntry {
     }
 }
 
+impl Message for LogEntry {}
+
 // =================================================================================================
 
 // =================================================================================================
 // Unit Tests
 // =================================================================================================
-#[cfg(test)]
-struct RawMessage(Vec<u8>);
-
-#[cfg(test)]
-impl Deref for RawMessage {
-    type Target = Vec<u8>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-impl DerefMut for RawMessage {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-#[cfg(test)]
-impl Encode for RawMessage {
-    fn encode(&self, dest: &mut VecDeque<u8>) -> Result<usize, EncodeError> {
-        return FRAME_BUF.with_borrow_mut(|frame| {
-            // For raw message, the data does not need to be serialized before creating a frame
-            let frame_len = create_frame(frame, self)?;
-            for i in 0..frame_len {
-                dest.push_back(frame[i]);
-            }
-            return Ok(frame_len);
-        });
-    }
-}
 
 #[cfg(test)]
 mod tests {
-    use rand::RngExt;
-
-    // Import everything from the parent module, including private functions
     use super::*;
+    use rand::RngExt;
     use std::{error::Error, iter, sync::OnceLock};
+
+    /// Raw data not encoded as a message type for unit testing
+    struct RawMessage(Vec<u8>);
+    impl Deref for RawMessage {
+        type Target = Vec<u8>;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl DerefMut for RawMessage {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+    impl Parse for RawMessage {
+        type DecoderType = CobsDecoderOwned;
+        fn parse(dec: &mut CobsDecoderOwned, b: &u8) -> Result<Option<Self>, ParseError> {
+            match parse_frame_byte(dec, b) {
+                Ok(0) => {
+                    // No error yet, but no message is fully received either
+                    return Ok(None);
+                }
+                Ok(n) => {
+                    // The decoder contains a decoded message (w/ valid crc)
+                    let msg = Vec::from(&dec.dest()[0..n]);
+                    dec.reset();
+                    return Ok(Some(Self(msg)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        fn reset(dec: &mut CobsDecoderOwned) {
+            dec.reset();
+        }
+    }
+    impl Encode for RawMessage {
+        fn encode(&self, dest: &mut VecDeque<u8>) -> Result<usize, EncodeError> {
+            return FRAME_BUF.with_borrow_mut(|frame| {
+                // For raw message, the data does not need to be serialized before creating a frame
+                let frame_len = create_frame(frame, self)?;
+                for i in 0..frame_len {
+                    dest.push_back(frame[i]);
+                }
+                return Ok(frame_len);
+            });
+        }
+    }
+    impl Message for RawMessage {}
 
     /*fn gen_controller_data() -> &'static [ControllerData; 100] {
         static ENV: OnceLock<[ControllerData; 100]> = OnceLock::new();
@@ -788,8 +768,7 @@ mod tests {
                     *it = FRAME_DELIM + 1;
                 }
             }
-            let msg = Message::_Raw(data.clone());
-
+            let _msg = RawMessage(data.clone());
         }
         return Ok(());
     }

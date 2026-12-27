@@ -1,6 +1,11 @@
-use crate::{Command, LogEntry, NtPair, protocol::{
-    CommandParser, ControllerData, ControllerParser, Encode, EncodeError, Handshake, HandshakeParser, LogParser, NetTableParser, ParseError, Parser,
-}};
+use crate::{
+    Command, LogEntry, NtPair,
+    protocol::{
+        CRC_LEN, ControllerData, Encode, EncodeError, Handshake, MAX_MSG_LEN, Message, Parse,
+        ParseError,
+    },
+};
+use cobs::CobsDecoderOwned;
 use log::{debug, error, info, warn};
 use mio::{
     Interest, Registry, Token, Waker,
@@ -20,14 +25,14 @@ use std::{
 // Port reader for TCP and UDP
 // =================================================================================================
 
-struct PortReader<MsgType> {
+struct PortReader<MsgType: Parse> {
     port_name: &'static str,
     data: [u8; 1024],
     start: usize, // inclusive
     end: usize,   // exclusive
-    _phantom: std::marker::PhantomData<MsgType>
+    _phantom: std::marker::PhantomData<MsgType>,
 }
-impl<MsgType> PortReader<MsgType> {
+impl<MsgType: Parse> PortReader<MsgType> {
     fn new(port_name: &'static str) -> Self {
         return Self {
             port_name: port_name,
@@ -37,7 +42,11 @@ impl<MsgType> PortReader<MsgType> {
             _phantom: std::marker::PhantomData,
         };
     }
-    fn read(&mut self, source: &mut impl Read, parser: &mut impl Parser<MessageType = MsgType>) -> io::Result<MsgType> {
+    fn read(
+        &mut self,
+        source: &mut impl Read,
+        dec: &mut MsgType::DecoderType,
+    ) -> io::Result<MsgType> {
         // Read until there is no more data (requirement for mio event polling to work) or we get
         // a message (in which case the caller is responsible for calling until there is not more
         // data to be read (WouldBlock error)
@@ -79,7 +88,7 @@ impl<MsgType> PortReader<MsgType> {
             } else {
                 // Chunk (still) has data in it. Handle from where it was left off previously
                 while self.start < self.end {
-                    let m = parser.parse(&self.data[self.start]);
+                    let m = MsgType::parse(dec, &self.data[self.start]);
                     self.start += 1;
                     match m {
                         Ok(None) => {}               // No message yet. Keep parsing
@@ -98,9 +107,10 @@ impl<MsgType> PortReader<MsgType> {
             }
         }
     }
-    fn reset(&mut self) {
+    fn reset(&mut self, dec: &mut MsgType::DecoderType) {
         self.start = 0;
         self.end = 0;
+        MsgType::reset(dec);
     }
 }
 
@@ -114,7 +124,7 @@ struct PortWriter<MsgType: Encode> {
     port_name: &'static str,
     wbuffer: Mutex<VecDeque<u8>>, // Store bytes pending writing
     waker: Waker,                 // Used to wake event loop
-    _phantom: std::marker::PhantomData<MsgType>
+    _phantom: std::marker::PhantomData<MsgType>,
 }
 impl<MsgType: Encode> PortWriter<MsgType> {
     pub fn new(
@@ -127,7 +137,7 @@ impl<MsgType: Encode> PortWriter<MsgType> {
             port_name: port_name,
             wbuffer: Mutex::new(VecDeque::with_capacity(1024)),
             waker: waker,
-            _phantom: std::marker::PhantomData
+            _phantom: std::marker::PhantomData,
         });
     }
     pub fn queue_write(&self, msg: &MsgType) -> io::Result<()> {
@@ -197,16 +207,16 @@ impl<MsgType: Encode> PortWriter<MsgType> {
 // Internal (shared) TCP port functionality
 // =================================================================================================
 
-struct TcpPortInternal<MsgType: Encode> {
-    listener: TcpListener,     // TCP server
-    stream: Option<TcpStream>, // Single connected client
-    stream_registered: bool,   // True if polling the client for events
-    name: &'static str,        // Human readable port name
-    reader: PortReader<MsgType>,        // Port reader and state
-    writer: PortWriter<MsgType>,        // Port writer and state
-    client_token: Token,       // Token for polling connected client
+struct TcpPortInternal<MsgType: Message> {
+    listener: TcpListener,       // TCP server
+    stream: Option<TcpStream>,   // Single connected client
+    stream_registered: bool,     // True if polling the client for events
+    name: &'static str,          // Human readable port name
+    reader: PortReader<MsgType>, // Port reader and state
+    writer: PortWriter<MsgType>, // Port writer and state
+    client_token: Token,         // Token for polling connected client
 }
-impl<MsgType: Encode> TcpPortInternal<MsgType> {
+impl<MsgType: Message> TcpPortInternal<MsgType> {
     fn bind(
         name: &'static str,
         address: SocketAddr,
@@ -227,9 +237,9 @@ impl<MsgType: Encode> TcpPortInternal<MsgType> {
             client_token: client_token,
         });
     }
-    fn read(&mut self, parser: &mut impl Parser<MessageType = MsgType>) -> io::Result<MsgType> {
+    fn read(&mut self, dec: &mut MsgType::DecoderType) -> io::Result<MsgType> {
         if let Some(s) = &mut self.stream {
-            return self.reader.read(s, parser);
+            return self.reader.read(s, dec);
         }
         error!(
             "Attempted to read from {} port, but no client was connected",
@@ -387,15 +397,15 @@ impl Write for UdpSocketWithReadWrite {
     }
 }
 
-struct UdpPortInternal<MsgType: Encode> {
+struct UdpPortInternal<MsgType: Message> {
     socket: UdpSocketWithReadWrite, // UDP server
     socket_registered: bool,        // Is polling registered
     name: &'static str,             // Human readable port name
-    reader: PortReader<MsgType>,             // Port reader and state
-    writer: PortWriter<MsgType>,             // Port writer and state
+    reader: PortReader<MsgType>,    // Port reader and state
+    writer: PortWriter<MsgType>,    // Port writer and state
     socket_token: Token,            // Token for polling the port
 }
-impl<MsgType: Encode> UdpPortInternal<MsgType> {
+impl<MsgType: Message> UdpPortInternal<MsgType> {
     fn bind(
         name: &'static str,
         address: SocketAddr,
@@ -416,8 +426,8 @@ impl<MsgType: Encode> UdpPortInternal<MsgType> {
             socket_token: socket_token,
         });
     }
-    fn read(&mut self, parser: &mut impl Parser<MessageType = MsgType>) -> io::Result<MsgType> {
-        return self.reader.read(&mut self.socket, parser);
+    fn read(&mut self, dec: &mut MsgType::DecoderType) -> io::Result<MsgType> {
+        return self.reader.read(&mut self.socket, dec);
     }
     #[allow(dead_code)]
     fn queue_write(&mut self, msg: &MsgType) -> io::Result<()> {
@@ -498,8 +508,6 @@ pub trait ServerPort<MsgType: Encode> {
 
 /// Public facing functions TCP ports must provide
 pub trait ServerTcpPort<MsgType: Encode>: ServerPort<MsgType> {
-    type SelfType;
-
     /// Bind the listener to the given `address` and configure polling for listener readable events
     /// on the given `registry` using the `listener_token`. The provided `name` is a human readable
     /// name that will be used in logs generated by this port. The provided `client_token` will be
@@ -511,7 +519,9 @@ pub trait ServerTcpPort<MsgType: Encode>: ServerPort<MsgType> {
         listener_token: Token,
         client_token: Token,
         wbuf_token: Token,
-    ) -> io::Result<Self::SelfType>;
+    ) -> io::Result<Self>
+    where
+        Self: Sized;
 
     /// Accept incoming client connections. If this port does not yet have a client, the connection
     /// will be accepted and stored. Subsequent connections will be rejected and dropped. This
@@ -530,8 +540,6 @@ pub trait ServerTcpPort<MsgType: Encode>: ServerPort<MsgType> {
 
 /// Public facing functions UDP ports must provide
 pub trait ServerUdpPort<MsgType: Encode>: ServerPort<MsgType> {
-    type SelfType;
-
     /// Bind the listener to the given `address`. Polling for socket readable events will be
     /// started later with the stored socket_token. The provided `name` is a human readable
     /// name that will be used in logs generated by this port.
@@ -541,7 +549,9 @@ pub trait ServerUdpPort<MsgType: Encode>: ServerPort<MsgType> {
         registry: &Registry,
         socket_token: Token,
         wbuf_token: Token,
-    ) -> io::Result<Self::SelfType>;
+    ) -> io::Result<Self>
+    where
+        Self: Sized;
 
     /// Start listening from a specific address and port. This is required before writing to the UDP
     /// port will work.
@@ -564,21 +574,19 @@ pub trait ServerUdpPort<MsgType: Encode>: ServerPort<MsgType> {
 
 pub struct ControllerPort {
     udp: UdpPortInternal<ControllerData>,
-    controller_parser: ControllerParser,
+    dec: CobsDecoderOwned,
 }
 impl ServerUdpPort<ControllerData> for ControllerPort {
-    type SelfType = ControllerPort;
-
     fn bind(
         name: &'static str,
         address: SocketAddr,
         registry: &Registry,
         socket_token: Token,
         wbuf_token: Token,
-    ) -> io::Result<Self::SelfType> {
+    ) -> io::Result<Self> {
         return Ok(Self {
             udp: UdpPortInternal::bind(name, address, registry, socket_token, wbuf_token)?,
-            controller_parser: ControllerParser::new(),
+            dec: CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN),
         });
     }
 
@@ -596,7 +604,7 @@ impl ServerUdpPort<ControllerData> for ControllerPort {
 }
 impl ServerPort<ControllerData> for ControllerPort {
     fn read(&mut self) -> io::Result<ControllerData> {
-        return self.udp.read(&mut self.controller_parser);
+        return self.udp.read(&mut self.dec);
     }
 
     fn name(&self) -> &str {
@@ -604,8 +612,7 @@ impl ServerPort<ControllerData> for ControllerPort {
     }
 
     fn reset_read_state(&mut self) {
-        self.udp.reader.reset();
-        self.controller_parser.reset();
+        self.udp.reader.reset(&mut self.dec);
     }
 
     fn reset_write_state(&mut self) {
@@ -631,10 +638,39 @@ impl ServerPort<ControllerData> for ControllerPort {
 // Command Port
 // =================================================================================================
 
-// Command port needs to work with either command or handshake message types
+/// Command port parse implementation will need multiple decoders depending on message type
+pub enum CHDecoder {
+    Handshake(Vec<u8>),
+    Command(CobsDecoderOwned),
+}
+
+/// Command port needs to work with either command or handshake message types
 pub enum CHWrapper {
     Command(Command),
     Handshake(Handshake),
+}
+impl Parse for CHWrapper {
+    type DecoderType = CHDecoder;
+    fn parse(dec: &mut CHDecoder, b: &u8) -> Result<Option<Self>, ParseError> {
+        match dec {
+            CHDecoder::Command(dec) => match Command::parse(dec, b) {
+                Ok(None) => return Ok(None),
+                Ok(Some(cmd)) => return Ok(Some(CHWrapper::Command(cmd))),
+                Err(e) => return Err(e),
+            },
+            CHDecoder::Handshake(dec) => match Handshake::parse(dec, b) {
+                Ok(None) => return Ok(None),
+                Ok(Some(hsk)) => return Ok(Some(CHWrapper::Handshake(hsk))),
+                Err(e) => return Err(e),
+            },
+        };
+    }
+    fn reset(dec: &mut CHDecoder) {
+        match dec {
+            CHDecoder::Handshake(dec) => Handshake::reset(dec),
+            CHDecoder::Command(dec) => Command::reset(dec),
+        }
+    }
 }
 impl Encode for CHWrapper {
     fn encode(&self, dest: &mut VecDeque<u8>) -> Result<usize, EncodeError> {
@@ -644,47 +680,15 @@ impl Encode for CHWrapper {
         }
     }
 }
-
-enum CHParser {
-    Command(CommandParser),
-    Handshake(HandshakeParser),
-}
-impl Parser for CHParser {
-    type MessageType = CHWrapper;
-    fn parse(&mut self, b: &u8) -> Result<Option<Self::MessageType>, ParseError> {
-        match self {
-            CHParser::Command(p) => {
-                match p.parse(b) {
-                    Ok(None) => return Ok(None),
-                    Ok(Some(cmd)) => return Ok(Some(CHWrapper::Command(cmd))),
-                    Err(e) => return Err(e),
-                }
-            },
-            CHParser::Handshake(p) => {
-                match p.parse(b) {
-                    Ok(None) => return Ok(None),
-                    Ok(Some(hsk)) => return Ok(Some(CHWrapper::Handshake(hsk))),
-                    Err(e) => return Err(e),
-                }
-            },
-        }
-    }
-    fn reset(&mut self) {
-        match self {
-            CHParser::Command(p) => p.reset(),
-            CHParser::Handshake(p) => p.reset(),
-        }
-    }
-}
+impl Message for CHWrapper {}
 
 pub struct CommandPort {
     tcp: TcpPortInternal<CHWrapper>,
-    cmd_parser: CHParser,
-    handshake_parser: CHParser,
+    dec_hsk: CHDecoder,
+    dec_cmd: CHDecoder,
     handshake_done: bool,
 }
 impl ServerTcpPort<CHWrapper> for CommandPort {
-    type SelfType = Self;
     fn bind(
         name: &'static str,
         address: SocketAddr,
@@ -692,7 +696,7 @@ impl ServerTcpPort<CHWrapper> for CommandPort {
         listener_token: Token,
         client_token: Token,
         wbuf_token: Token,
-    ) -> io::Result<Self::SelfType> {
+    ) -> io::Result<Self> {
         return Ok(Self {
             tcp: TcpPortInternal::bind(
                 name,
@@ -702,8 +706,8 @@ impl ServerTcpPort<CHWrapper> for CommandPort {
                 client_token,
                 wbuf_token,
             )?,
-            cmd_parser: CHParser::Command(CommandParser::new()),
-            handshake_parser: CHParser::Handshake(HandshakeParser::new()),
+            dec_hsk: CHDecoder::Handshake(Vec::with_capacity(8)),
+            dec_cmd: CHDecoder::Command(CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN)),
             handshake_done: false,
         });
     }
@@ -712,6 +716,7 @@ impl ServerTcpPort<CHWrapper> for CommandPort {
     }
     fn drop_client(&mut self, registry: Option<&Registry>) {
         self.reset_read_state();
+        self.reset_write_state();
         return self.tcp.drop_client(registry);
     }
     fn client_ip(&self) -> Option<IpAddr> {
@@ -721,18 +726,17 @@ impl ServerTcpPort<CHWrapper> for CommandPort {
 impl ServerPort<CHWrapper> for CommandPort {
     fn read(&mut self) -> io::Result<CHWrapper> {
         if self.handshake_done {
-            return self.tcp.read(&mut self.cmd_parser);
+            return self.tcp.read(&mut self.dec_cmd);
         } else {
-            return self.tcp.read(&mut self.handshake_parser);
+            return self.tcp.read(&mut self.dec_hsk);
         }
     }
     fn name(&self) -> &str {
         return self.tcp.name;
     }
     fn reset_read_state(&mut self) {
-        self.handshake_parser.reset();
-        self.cmd_parser.reset();
-        self.tcp.reader.reset();
+        self.tcp.reader.reset(&mut self.dec_hsk);
+        self.tcp.reader.reset(&mut self.dec_cmd);
         self.handshake_done = false;
     }
     fn reset_write_state(&mut self) {
@@ -757,10 +761,9 @@ impl ServerPort<CHWrapper> for CommandPort {
 
 pub struct NetTablePort {
     tcp: TcpPortInternal<NtPair>,
-    nt_parser: NetTableParser,
+    dec: CobsDecoderOwned,
 }
 impl ServerTcpPort<NtPair> for NetTablePort {
-    type SelfType = Self;
     fn bind(
         name: &'static str,
         address: SocketAddr,
@@ -768,7 +771,7 @@ impl ServerTcpPort<NtPair> for NetTablePort {
         listener_token: Token,
         client_token: Token,
         wbuf_token: Token,
-    ) -> io::Result<Self::SelfType> {
+    ) -> io::Result<Self> {
         return Ok(Self {
             tcp: TcpPortInternal::bind(
                 name,
@@ -778,14 +781,15 @@ impl ServerTcpPort<NtPair> for NetTablePort {
                 client_token,
                 wbuf_token,
             )?,
-            nt_parser: NetTableParser::new(),
+            dec: CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN),
         });
     }
     fn accept_client(&mut self) -> io::Result<(Option<IpAddr>, Vec<IpAddr>)> {
         return self.tcp.accept_client();
     }
     fn drop_client(&mut self, registry: Option<&Registry>) {
-        self.nt_parser.reset();
+        self.reset_read_state();
+        self.reset_write_state();
         return self.tcp.drop_client(registry);
     }
     fn client_ip(&self) -> Option<IpAddr> {
@@ -794,14 +798,13 @@ impl ServerTcpPort<NtPair> for NetTablePort {
 }
 impl ServerPort<NtPair> for NetTablePort {
     fn read(&mut self) -> io::Result<NtPair> {
-        return self.tcp.read(&mut self.nt_parser);
+        return self.tcp.read(&mut self.dec);
     }
     fn name(&self) -> &str {
         return self.tcp.name;
     }
     fn reset_read_state(&mut self) {
-        self.nt_parser.reset();
-        self.tcp.reader.reset();
+        self.tcp.reader.reset(&mut self.dec);
     }
     fn reset_write_state(&mut self) {
         self.tcp.writer.reset();
@@ -825,10 +828,9 @@ impl ServerPort<NtPair> for NetTablePort {
 
 pub struct LogPort {
     tcp: TcpPortInternal<LogEntry>,
-    log_parser: LogParser,
+    dec: CobsDecoderOwned,
 }
 impl ServerTcpPort<LogEntry> for LogPort {
-    type SelfType = Self;
     fn bind(
         name: &'static str,
         address: SocketAddr,
@@ -836,7 +838,7 @@ impl ServerTcpPort<LogEntry> for LogPort {
         listener_token: Token,
         client_token: Token,
         wbuf_token: Token,
-    ) -> io::Result<Self::SelfType> {
+    ) -> io::Result<Self> {
         return Ok(Self {
             tcp: TcpPortInternal::bind(
                 name,
@@ -846,14 +848,15 @@ impl ServerTcpPort<LogEntry> for LogPort {
                 client_token,
                 wbuf_token,
             )?,
-            log_parser: LogParser::new(),
+            dec: CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN),
         });
     }
     fn accept_client(&mut self) -> io::Result<(Option<IpAddr>, Vec<IpAddr>)> {
         return self.tcp.accept_client();
     }
     fn drop_client(&mut self, registry: Option<&Registry>) {
-        self.log_parser.reset();
+        self.reset_read_state();
+        self.reset_write_state();
         return self.tcp.drop_client(registry);
     }
     fn client_ip(&self) -> Option<IpAddr> {
@@ -862,14 +865,13 @@ impl ServerTcpPort<LogEntry> for LogPort {
 }
 impl ServerPort<LogEntry> for LogPort {
     fn read(&mut self) -> io::Result<LogEntry> {
-        return self.tcp.read(&mut self.log_parser);
+        return self.tcp.read(&mut self.dec);
     }
     fn name(&self) -> &str {
         return self.tcp.name;
     }
     fn reset_read_state(&mut self) {
-        self.log_parser.reset();
-        self.tcp.reader.reset();
+        self.tcp.reader.reset(&mut self.dec);
     }
     fn reset_write_state(&mut self) {
         self.tcp.writer.reset();
