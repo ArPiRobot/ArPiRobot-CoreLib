@@ -645,6 +645,7 @@ pub enum CHDecoder {
 }
 
 /// Command port needs to work with either command or handshake message types
+#[derive(Eq, PartialEq, Debug, Clone)]
 pub enum CHWrapper {
     Command(Command),
     Handshake(Handshake),
@@ -888,3 +889,4 @@ impl ServerPort<LogEntry> for LogPort {
 }
 
 // =================================================================================================
+

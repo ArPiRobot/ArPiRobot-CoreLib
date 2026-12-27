@@ -203,7 +203,9 @@ impl Error for ParseError {}
 pub trait Parse {
     type DecoderType;
 
-    fn parse(dec: &mut Self::DecoderType, b: &u8) -> Result<Option<Self>, ParseError> where Self: Sized;
+    fn parse(dec: &mut Self::DecoderType, b: &u8) -> Result<Option<Self>, ParseError>
+    where
+        Self: Sized;
 
     fn reset(dec: &mut Self::DecoderType);
 }
@@ -240,7 +242,7 @@ fn parse_frame_byte(dec: &mut CobsDecoderOwned, b: &u8) -> Result<usize, ParseEr
                 // CRC check failed
                 return Err(ParseError::MessageIntegrityError);
             }
-            return Ok(data.len() - CRC_LEN);
+            return Ok(n - CRC_LEN);
         }
     }
 }
@@ -358,7 +360,7 @@ pub fn create_frame(outframe: &mut [u8], inmsg: &[u8]) -> Result<usize, EncodeEr
 
 /// Trait for messages. Currently just exists to define that messages must implement both encode and
 /// parse traits. Adds no additional functionality
-pub trait Message: Encode + Parse {}
+pub trait Message: Encode + Parse + PartialEq + std::fmt::Debug + Clone {}
 
 // =================================================================================================
 
@@ -367,7 +369,7 @@ pub trait Message: Encode + Parse {}
 // =================================================================================================
 
 /// Wrap the vec in a custom type so custom traits can be implemented on it
-#[derive(Debug)]
+#[derive(Eq, PartialEq, Debug, Clone)]
 pub struct Handshake(pub Vec<u32>);
 
 impl Deref for Handshake {
@@ -448,22 +450,12 @@ impl Message for Handshake {}
 
 /// Controller state message
 // TODO: Make sure this can be serialized efficiently (eg the vec<bool>)
+#[derive(Eq, PartialEq, Debug, Clone)]
 pub struct ControllerData {
     num: u8,
     axes: Vec<u16>,
     buttons: Vec<bool>,
     dpads: Vec<u8>,
-}
-
-impl Clone for ControllerData {
-    fn clone(&self) -> Self {
-        Self {
-            num: self.num.clone(),
-            axes: self.axes.clone(),
-            buttons: self.buttons.clone(),
-            dpads: self.dpads.clone(),
-        }
-    }
 }
 
 impl Parse for ControllerData {
@@ -509,6 +501,7 @@ impl Message for ControllerData {}
 
 // TODO: Make sure this can be serialized efficiently
 /// Commands that can be sent from the drive station to the robot
+#[derive(Eq, PartialEq, Debug, Clone)]
 pub enum Command {
     Disable,
     Enable,
@@ -557,6 +550,7 @@ impl Message for Command {}
 // =================================================================================================
 
 // TODO: Make sure this can be serialized efficiently
+#[derive(PartialEq, Debug, Clone)]
 pub enum NtValue {
     Integer(i64),
     Float(f64),
@@ -564,6 +558,7 @@ pub enum NtValue {
     Raw(Vec<u8>),
 }
 
+#[derive(PartialEq, Debug, Clone)]
 pub struct NtPair {
     key: String,
     value: NtValue,
@@ -612,6 +607,7 @@ impl Message for NtPair {}
 
 // NOTE: Not using Logger's Record data type directly as this is not a data type this crate owns and
 // thus it could change (which would require a protocol version change) unexpectedly
+#[derive(Eq, PartialEq, Debug, Clone)]
 pub struct LogEntry {
     level: String,
     target: String,
@@ -662,10 +658,15 @@ impl Message for LogEntry {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::RngExt;
-    use std::{error::Error, iter, sync::OnceLock};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use std::{error::Error, sync::OnceLock};
+
+    // =============================================================================================
+    // Raw messages used to encode/decode raw bytes for unit testing only (no serialization)
+    // =============================================================================================
 
     /// Raw data not encoded as a message type for unit testing
+    #[derive(Eq, PartialEq, Debug, Clone)]
     struct RawMessage(Vec<u8>);
     impl Deref for RawMessage {
         type Target = Vec<u8>;
@@ -713,78 +714,137 @@ mod tests {
     }
     impl Message for RawMessage {}
 
-    /*fn gen_controller_data() -> &'static [ControllerData; 100] {
-        static ENV: OnceLock<[ControllerData; 100]> = OnceLock::new();
+    // =============================================================================================
+
+    // =============================================================================================
+    // Test message generation
+    // =============================================================================================
+
+    const RAW_DATA_LEN: usize = 100;
+    const NUM_RANDOM_MSGS: usize = 50;
+
+    /// Generate raw messages without delimiters. These are generated once and re-used across each
+    /// test case running on random raw messages, but will be re-generated each invocation
+    fn gen_raw_data_nodelim() -> &'static [RawMessage; NUM_RANDOM_MSGS] {
+        static ENV: OnceLock<[RawMessage; NUM_RANDOM_MSGS]> = OnceLock::new();
         return ENV.get_or_init(|| {
-            // TODO: Generate random
+            let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+            core::array::from_fn(|_| {
+                let mut buf = vec![0u8; RAW_DATA_LEN];
+                rng.fill(&mut buf[..]);
+                // Strip any delimiter bytes
+                for it in buf.iter_mut() {
+                    if *it == FRAME_DELIM {
+                        *it = FRAME_DELIM ^ 0xFF;
+                    }
+                }
+                RawMessage(buf)
+            })
         });
+    }
+
+    // TODO: Other message types
+
+    // =============================================================================================
+
+    // =============================================================================================
+    // Equality comparison test cases
+    // =============================================================================================
+
+    /// Test equality comparison for a given message type as other tests rely on it working
+    fn test_equality<MsgType: Message>(messages: &[MsgType]) -> Result<(), Box<dyn Error>> {
+        // Need at least two different messages (assumption is all in the array are different)
+        assert_ne!(messages.len(), 0);
+        assert_ne!(messages.len(), 1);
+
+        // For each message, make sure it is equal to a copy of itself, but not equal to any other
+        // messages in the given list (assumption is each message is different in the input array)
+        for i in 0..messages.len() {
+            for j in 0..messages.len() {
+                let copy = messages[j].clone();
+                if i == j {
+                    assert_eq!(messages[i], copy);
+                } else {
+                    assert_ne!(messages[i], copy);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    /// Test equality comparison of raw messages
+    #[test]
+    fn test_equality_raw() -> Result<(), Box<dyn Error>> {
+        let msgs = gen_raw_data_nodelim(); // Could use either nodelim or withdelim for this test
+        return test_equality(msgs);
+    }
+
+    // TODO: Test equality comparison of controller data messages
+    /*#[test]
+    fn test_equality_controller() -> Result<(), Box<dyn Error>> {
+        let msgs = gen_controller_data();
+        return test_equality(msgs);
     }*/
 
+    // TODO: Other message types
+    
+    // =============================================================================================
+
+
+    // =============================================================================================
+    // Message encode / decode test cases
+    // =============================================================================================
+
     /// Test Encode / Decode of a given message type
-    /*fn test_encode_decode<MsgType>(messages: &[MsgType]) -> Result<(), Box<dyn Error>> {
+    fn test_encode_decode<MsgType: Message>(
+        dec: &mut MsgType::DecoderType,
+        messages: &[MsgType],
+    ) -> Result<(), Box<dyn Error>> {
+        assert_ne!(messages.len(), 0);
         for msg in messages {
             // Encode it
             let mut dest = VecDeque::with_capacity(calc_max_frame_len(MAX_MSG_LEN));
-            let written = encode_message(&mut dest, &msg)?;
-            assert_eq!(written, 101); // With no delim bytes and message length < 254 bytes only
-            // one byte overhead is expected once encoded
+            let frame_len = msg.encode(&mut dest)?;
+            assert_ne!(frame_len, 0);
+            println!("frame_len = {}", frame_len);
 
             // Decode it
-            let mut parser: InternalCommonParser<Vec<u8>> = InternalCommonParser::new();
-            let mut iter = dest.iter().peekable();
-            let mut final_data: Vec<u8> = Vec::with_capacity(0);
-            while let Some(b) = iter.next() {
-                let is_last = iter.peek().is_none();
-                let res = parser.parse(&b)?;
+            let dec_msg: MsgType;
+            MsgType::reset(dec);
+            for i in 0..frame_len {
+                let Some(b) = dest.pop_front() else { 
+                    assert!(false);
+                    unreachable!("See assert false above");
+                };
+                let is_last = i == frame_len - 1;
+                let res = MsgType::parse(dec, &b)?;
                 if is_last {
                     assert!(res.is_some());
-                    final_data = res.unwrap();
+                    // Make sure decoded message matches original
+                    dec_msg = res.unwrap();
+                    assert_eq!(*msg, dec_msg);
                     break;
                 } else {
                     assert!(res.is_none());
                 }
             }
-
-            // Make sure vector matches
-            assert_eq!(data.len(), final_data.len());
-            for i in 0..100 {
-                assert_eq!(data[i], final_data[i]);
-            }
-        }
-        return Ok(());
-    }*/
-
-    /// Test raw encoding and decoding messages without delimiters in them
-    #[test]
-    fn test_encode_decode_raw_nodelim() -> Result<(), Box<dyn Error>> {
-        let mut rng = rand::rng();
-        for _ in 0..100 {
-            // Generate a random data set without delimiter bytes
-            let mut data: Vec<u8> = iter::repeat_with(|| rng.random_range(0..255))
-                .take(100)
-                .collect();
-            for it in &mut data {
-                if *it == FRAME_DELIM {
-                    *it = FRAME_DELIM + 1;
-                }
-            }
-            let _msg = RawMessage(data.clone());
         }
         return Ok(());
     }
 
-    // Test encoding and decoding controller data messages works as expected with typical data
-    /*#[test]
-    fn test_encode_decode_controller() {
-        let mut buf: VecDeque<u8> = VecDeque::with_capacity(calc_max_frame_len(MAX_MSG_LEN));
-        for data in gen_controller_data() {
-            let written_count = encode_message(&mut buf, &Message::ControllerData(data.clone()));
-            assert!(written_count > 0);
-            assert!(written_count <= calc_max_frame_len(MAX_MSG_LEN));
-            let parser = ControllerParser::new();
-            parser.parse(buf.as_slices()[0])
-        }
-    }*/
+    /// Test raw encoding and decoding messages without delimiters in them
+    #[test]
+    fn test_encode_decode_raw_nodelim() -> Result<(), Box<dyn Error>> {
+        let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+        let msgs = gen_raw_data_nodelim();
+        return test_encode_decode(&mut dec, msgs);
+    }
+
+    // TODO: Raw with delims
+    
+    // TODO: Other message types
+
+    // =============================================================================================
 
     // TODO: Encode failure with too long
     // TODO: Decode faiulre with CRC tampering
@@ -796,3 +856,4 @@ mod tests {
 }
 
 // =================================================================================================
+
