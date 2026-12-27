@@ -312,39 +312,39 @@ fn test_equality<MsgType: Message>(messages: &[MsgType]) -> Result<(), Box<dyn E
 
 /// Test equality comparison of raw messages
 #[test]
-fn test_equality_raw() -> Result<(), Box<dyn Error>> {
+fn raw_message_equality() -> Result<(), Box<dyn Error>> {
     let msgs = gen_raw_data_nodelim(); // Could use either nodelim or withdelim for this test
     return test_equality(msgs);
 }
 
 /// Test equality comparison of controller data messages
 #[test]
-fn test_equality_controller() -> Result<(), Box<dyn Error>> {
+fn controller_data_equality() -> Result<(), Box<dyn Error>> {
     let msgs = gen_controller_data();
     return test_equality(msgs);
 }
 
 /// Test equality comparison of handshake messages
 #[test]
-fn test_equality_handshake() -> Result<(), Box<dyn Error>> {
+fn handshake_equality() -> Result<(), Box<dyn Error>> {
     let msgs = gen_handshakes();
     return test_equality(msgs);
 }
 
 #[test]
-fn test_equality_command() -> Result<(), Box<dyn Error>> {
+fn command_equality() -> Result<(), Box<dyn Error>> {
     let msgs = gen_commands();
     return test_equality(msgs);
 }
 
 #[test]
-fn test_equality_ntpair() -> Result<(), Box<dyn Error>> {
+fn nt_pair_equality() -> Result<(), Box<dyn Error>> {
     let msgs = gen_ntpairs();
     return test_equality(msgs);
 }
 
 #[test]
-fn test_equality_logentry() -> Result<(), Box<dyn Error>> {
+fn log_entry_equality() -> Result<(), Box<dyn Error>> {
     let msgs = gen_logentries();
     return test_equality(msgs);
 }
@@ -395,7 +395,7 @@ fn test_encode_decode<MsgType: Message>(
 
 /// Test raw encoding and decoding messages without delimiters in them
 #[test]
-fn test_encode_decode_raw_nodelim() -> Result<(), Box<dyn Error>> {
+fn raw_no_delim_encode_decode() -> Result<(), Box<dyn Error>> {
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
     let msgs = gen_raw_data_nodelim();
     return test_encode_decode(&mut dec, msgs);
@@ -403,7 +403,7 @@ fn test_encode_decode_raw_nodelim() -> Result<(), Box<dyn Error>> {
 
 /// Test raw encoding and decoding messages with delimiters in them
 #[test]
-fn test_encode_decode_raw_withdelim() -> Result<(), Box<dyn Error>> {
+fn raw_with_delim_encode_decode() -> Result<(), Box<dyn Error>> {
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
     let msgs = gen_raw_data_withdelim();
     return test_encode_decode(&mut dec, msgs);
@@ -411,7 +411,7 @@ fn test_encode_decode_raw_withdelim() -> Result<(), Box<dyn Error>> {
 
 /// Test encoding and decoding controller data messages
 #[test]
-fn test_encode_decode_controller() -> Result<(), Box<dyn Error>> {
+fn controller_data_encode_decode() -> Result<(), Box<dyn Error>> {
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
     let msgs = gen_controller_data();
     return test_encode_decode(&mut dec, msgs);
@@ -419,14 +419,14 @@ fn test_encode_decode_controller() -> Result<(), Box<dyn Error>> {
 
 /// Test encoding and decoding handshake messages
 #[test]
-fn test_encode_decode_handshake() -> Result<(), Box<dyn Error>> {
+fn handshake_encode_decode() -> Result<(), Box<dyn Error>> {
     let mut dec: Vec<u8> = Vec::with_capacity(9);
     let msgs = gen_handshakes();
     return test_encode_decode(&mut dec, msgs);
 }
 
 #[test]
-fn test_encode_decode_command() -> Result<(), Box<dyn Error>> {
+fn command_encode_decode() -> Result<(), Box<dyn Error>> {
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
     let msgs = gen_commands();
     return test_encode_decode(&mut dec, msgs);
@@ -448,8 +448,16 @@ fn test_encode_decode_logentry() -> Result<(), Box<dyn Error>> {
 
 // =============================================================================================
 
+// =============================================================================================
+// Frame creation failure cases
+// =============================================================================================
+
+
+
+// =============================================================================================
+
 // TODO: Encode failure with too long
-// TODO: Decode faiulre with CRC tampering
+// TODO: Decode failure with CRC tampering
 // TODO: Decode failure with too long
 // TODO: Decode failure with modified/illegal COBS but re-written CRC
 // TODO: Encode failures with too many axes or buttons leading to too large message
