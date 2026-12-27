@@ -425,7 +425,26 @@ fn test_encode_decode_handshake() -> Result<(), Box<dyn Error>> {
     return test_encode_decode(&mut dec, msgs);
 }
 
-// TODO: Other message types
+#[test]
+fn test_encode_decode_command() -> Result<(), Box<dyn Error>> {
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    let msgs = gen_commands();
+    return test_encode_decode(&mut dec, msgs);
+}
+
+#[test]
+fn test_encode_decode_ntpair() -> Result<(), Box<dyn Error>> {
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    let msgs = gen_ntpairs();
+    return test_encode_decode(&mut dec, msgs);
+}
+
+#[test]
+fn test_encode_decode_logentry() -> Result<(), Box<dyn Error>> {
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    let msgs = gen_logentries();
+    return test_encode_decode(&mut dec, msgs);
+}
 
 // =============================================================================================
 
