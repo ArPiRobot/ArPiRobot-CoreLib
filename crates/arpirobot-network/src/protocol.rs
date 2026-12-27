@@ -793,6 +793,37 @@ mod tests {
         });
     }
 
+    /// Generate handshake messages
+    fn gen_handshakes() -> &'static [Handshake; NUM_RANDOM_MSGS] {
+        static ENV: OnceLock<[Handshake; NUM_RANDOM_MSGS]> = OnceLock::new();
+        return ENV.get_or_init(|| {
+            let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+            core::array::from_fn(|idx| {
+                let num_versions: usize = if idx == 0 {
+                    // Ensure only one element with length 0 so there are not identical handshakes
+                    0
+                } else {
+                    // Pick a random number of versions for other handshakes
+                    rng.random_range(1..8)
+                };
+                let mut versions = vec![0u32; num_versions];
+                rng.fill(&mut versions);
+                for it in versions.iter_mut() {
+                    if *it == PROTOCOL_INVALID {
+                        *it = PROTOCOL_INVALID + 1;
+                    }
+                }
+                assert_eq!(versions.len(), num_versions);
+                assert!(!versions.contains(&PROTOCOL_INVALID));
+                versions.push(PROTOCOL_INVALID);
+                assert_eq!(versions.len(), num_versions+1);
+                assert!(versions.contains(&PROTOCOL_INVALID));
+                Handshake(versions)
+            })
+        });
+
+    }
+
     // TODO: Other message types
     
     // =============================================================================================
@@ -829,10 +860,17 @@ mod tests {
         return test_equality(msgs);
     }
 
-    // TODO: Test equality comparison of controller data messages
+    /// Test equality comparison of controller data messages
     #[test]
     fn test_equality_controller() -> Result<(), Box<dyn Error>> {
         let msgs = gen_controller_data();
+        return test_equality(msgs);
+    }
+
+    /// Test equality comparison of handshake messages
+    #[test]
+    fn test_equality_handshake() -> Result<(), Box<dyn Error>> {
+        let msgs = gen_handshakes();
         return test_equality(msgs);
     }
 
@@ -903,6 +941,14 @@ mod tests {
     fn test_encode_decode_controller() -> Result<(), Box<dyn Error>> {
         let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
         let msgs = gen_controller_data();
+        return test_encode_decode(&mut dec, msgs);
+    }
+
+    /// Test encoding and decoding handshake messages
+    #[test]
+    fn test_encode_decode_handshake() -> Result<(), Box<dyn Error>> {
+        let mut dec: Vec<u8> = Vec::with_capacity(9);
+        let msgs = gen_handshakes();
         return test_encode_decode(&mut dec, msgs);
     }
     
