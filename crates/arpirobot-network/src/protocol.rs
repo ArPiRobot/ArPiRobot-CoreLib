@@ -738,13 +738,63 @@ mod tests {
                         *it = FRAME_DELIM ^ 0xFF;
                     }
                 }
+                assert!(!buf.contains(&FRAME_DELIM));
                 RawMessage(buf)
             })
         });
     }
 
-    // TODO: Other message types
+    /// Generate raw messages with delimiters
+    fn gen_raw_data_withdelim() -> &'static [RawMessage; NUM_RANDOM_MSGS] {
+        static ENV: OnceLock<[RawMessage; NUM_RANDOM_MSGS]> = OnceLock::new();
+        return ENV.get_or_init(|| {
+            let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+            core::array::from_fn(|_| {
+                let mut buf = vec![0u8; RAW_DATA_LEN];
+                rng.fill(&mut buf[..]);
+                // Pick 3 random spots in each and place a delimiter byte there
+                // Could be more from random fill, but there will be at least 3 delim bytes per
+                // generated message this way
+                for _ in 0..3 {
+                    let pos = rng.random_range(0..RAW_DATA_LEN);
+                    buf[pos] = FRAME_DELIM;
+                }
+                assert!(buf.contains(&FRAME_DELIM));
+                RawMessage(buf)
+            })
+        });
+    }
 
+    /// Generate controller data messages
+    fn gen_controller_data() -> &'static [ControllerData; NUM_RANDOM_MSGS] {
+        static ENV: OnceLock<[ControllerData; NUM_RANDOM_MSGS]> = OnceLock::new();
+        return ENV.get_or_init(|| {
+            let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+            core::array::from_fn(|_| {
+                let num_axes = rng.random_range(3..10);
+                let num_btns = rng.random_range(8..30);
+                let num_dpads = rng.random_range(0..10);
+                let mut axes: Vec<u16> = vec![0u16; num_axes];
+                rng.fill(&mut axes);
+                let mut btns: Vec<bool> = vec![false; num_btns];
+                btns.fill_with(||rng.random_bool(0.5));
+                let mut dpads: Vec<u8> = vec![0u8; num_dpads];
+                rng.fill(&mut dpads);
+                assert_eq!(axes.len(), num_axes);
+                assert_eq!(btns.len(), num_btns);
+                assert_eq!(dpads.len(), num_dpads);
+                ControllerData {
+                    num: rng.random_range(0..=255),
+                    axes: axes,
+                    buttons: btns,
+                    dpads: dpads,
+                }
+            })
+        });
+    }
+
+    // TODO: Other message types
+    
     // =============================================================================================
 
     // =============================================================================================
@@ -780,11 +830,11 @@ mod tests {
     }
 
     // TODO: Test equality comparison of controller data messages
-    /*#[test]
+    #[test]
     fn test_equality_controller() -> Result<(), Box<dyn Error>> {
         let msgs = gen_controller_data();
         return test_equality(msgs);
-    }*/
+    }
 
     // TODO: Other message types
     
@@ -840,7 +890,21 @@ mod tests {
         return test_encode_decode(&mut dec, msgs);
     }
 
-    // TODO: Raw with delims
+    /// Test raw encoding and decoding messages with delimiters in them
+    #[test]
+    fn test_encode_decode_raw_withdelim() -> Result<(), Box<dyn Error>> {
+        let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+        let msgs = gen_raw_data_withdelim();
+        return test_encode_decode(&mut dec, msgs);
+    }
+
+    /// Test encoding and decoding controller data messages
+    #[test]
+    fn test_encode_decode_controller() -> Result<(), Box<dyn Error>> {
+        let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+        let msgs = gen_controller_data();
+        return test_encode_decode(&mut dec, msgs);
+    }
     
     // TODO: Other message types
 
