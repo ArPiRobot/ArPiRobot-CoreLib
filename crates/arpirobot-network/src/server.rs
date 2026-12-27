@@ -69,9 +69,9 @@
 //!       that port
 //!     - Data queued to be written to each client will be written
 
-use crate::protocol::{Message, PROTOCOL_INVALID, PROTOCOL_VERSION};
+use crate::protocol::{Encode, Handshake, PROTOCOL_INVALID, PROTOCOL_VERSION};
 use crate::server_ports::{
-    CommandPort, ControllerPort, LogPort, NetTablePort, ServerPort, ServerTcpPort, ServerUdpPort,
+    CHWrapper, CommandPort, ControllerPort, LogPort, NetTablePort, ServerPort, ServerTcpPort, ServerUdpPort,
 };
 use crate::{Command, LogEntry, NtPair};
 use log::{debug, error, info, warn};
@@ -127,7 +127,7 @@ struct Callbacks {
     nt_callback: Option<NtCallback>,
 }
 
-type MessageHandler = fn(&mut dyn ServerPort, &State, &mut Callbacks, &Message) -> Option<State>;
+type MessageHandler<MsgType> = fn(&mut dyn ServerPort<MsgType>, &State, &mut Callbacks, &MsgType) -> Option<State>;
 
 /// Server implementation
 pub struct Server {
@@ -257,7 +257,7 @@ impl Server {
     // TODO: Callback registration for commands and NT entries
 
     pub fn queue_nt(&mut self, pair: NtPair) {
-        match self.nt_port.queue_write(&Message::NtPair(pair)) {
+        match self.nt_port.queue_write(&pair) {
             Err(_) => {
                 error!("Failed to queue net table message. Server is probably dead");
             }
@@ -266,7 +266,7 @@ impl Server {
     }
 
     pub fn queue_log(&mut self, entry: LogEntry) {
-        match self.log_port.queue_write(&Message::LogEntry(entry)) {
+        match self.log_port.queue_write(&entry) {
             Err(_) => {
                 error!("Failed to queue log message. Server is probably dead")
             }
@@ -351,7 +351,7 @@ impl Server {
     }
 
     // Helper to wrap port poll settings with error handling
-    fn poll(port: &mut impl ServerPort, registry: &Registry, interest: Option<Interest>) {
+    fn poll<T: Encode>(port: &mut impl ServerPort<T>, registry: &Registry, interest: Option<Interest>) {
         match port.poll(registry, interest) {
             Ok(_) => {}
             Err(_) => {
@@ -365,8 +365,8 @@ impl Server {
 
     /// Accept clients on a specific port and handle accepted/rejected connections. Returns the new
     /// server state if it should transition, else returns None
-    fn do_accept(
-        port: &mut impl ServerTcpPort,
+    fn do_accept<T: Encode>(
+        port: &mut impl ServerTcpPort<T>,
         state: State,
         client_ip: Option<IpAddr>,
     ) -> Option<State> {
@@ -414,11 +414,11 @@ impl Server {
     }
 
     /// Read and handle messages from the given client
-    fn do_read(
-        port: &mut impl ServerPort,
+    fn do_read<T: Encode>(
+        port: &mut impl ServerPort<T>,
         state: &State,
         callbacks: &mut Callbacks,
-        handler: MessageHandler,
+        handler: MessageHandler<T>,
     ) -> Option<State> {
         let mut new_state: Option<State> = None;
         // Loop until there is no message. This is to ensure that mio event is fully drained
@@ -441,8 +441,8 @@ impl Server {
         return new_state;
     }
 
-    fn do_write(
-        port: &mut impl ServerTcpPort,
+    fn do_write<T: Encode>(
+        port: &mut impl ServerTcpPort<T>,
         state: &State,
         registry: &Registry,
     ) -> Option<State> {
@@ -478,13 +478,13 @@ impl Server {
     // =============================================================================================
 
     fn handle_cmd_message(
-        port: &mut dyn ServerPort,
+        port: &mut dyn ServerPort<CHWrapper>,
         state: &State,
         callbacks: &mut Callbacks,
-        msg: &Message,
+        msg: &CHWrapper,
     ) -> Option<State> {
         match (state, msg) {
-            (State::Handshook, Message::Command(cmd)) => {
+            (State::Handshook, CHWrapper::Command(cmd)) => {
                 if let Some(c) = &mut callbacks.cmd_callback {
                     c(cmd);
                 }
@@ -494,7 +494,7 @@ impl Server {
                 error!("BUG: Got unexpected message type in handshook state");
                 return None;
             }
-            (State::Connected, Message::Handshake(remote_versions)) => {
+            (State::Connected, CHWrapper::Handshake(remote_versions)) => {
                 // Respond to handshake
                 debug!("Client versions: {:?}", remote_versions);
                 let version = if remote_versions.contains(&PROTOCOL_VERSION) {
@@ -504,7 +504,7 @@ impl Server {
                     warn!("Client sent unsupported versions during handshaking.");
                     PROTOCOL_INVALID
                 };
-                match port.queue_write(&Message::Handshake(vec![version])) {
+                match port.queue_write(&CHWrapper::Handshake(Handshake(vec![version]))) {
                     Err(_) => {
                         error!("Queue write on command port failed. Server is probably dead.");
                     }
@@ -531,20 +531,16 @@ impl Server {
     }
 
     fn handle_nt_message(
-        port: &mut dyn ServerPort,
+        _port: &mut dyn ServerPort<NtPair>,
         state: &State,
         callbacks: &mut Callbacks,
-        msg: &Message,
+        msg: &NtPair,
     ) -> Option<State> {
-        match (state, msg) {
-            (State::Handshook, Message::NtPair(pair)) => {
+        match state {
+            State::Handshook => {
                 if let Some(c) = &mut callbacks.nt_callback {
-                    c(pair);
+                    c(msg);
                 }
-                return None;
-            }
-            (State::Handshook, _) => {
-                error!("BUG: Got unexpected message type in handshook state");
                 return None;
             }
             _ => {
