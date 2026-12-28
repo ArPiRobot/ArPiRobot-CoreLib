@@ -356,6 +356,18 @@ fn log_entry_equality() -> Result<(), Box<dyn Error>> {
     return test_equality(msgs);
 }
 
+#[test]
+fn chwrap_equality() -> Result<(), Box<dyn Error>> {
+    let hsks = gen_handshakes();
+    let cmds = gen_commands();
+    let msgs: Vec<CHWrapper> = hsks
+        .into_iter()
+        .map(|h| CHWrapper::Handshake(h.clone()))
+        .chain(cmds.into_iter().map(|c| CHWrapper::Command(c.clone())))
+        .collect();
+    return test_equality(&msgs);
+}
+
 // =================================================================================================
 
 // =================================================================================================
@@ -450,6 +462,18 @@ fn log_entry_encode_decode() -> Result<(), Box<dyn Error>> {
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
     let msgs = gen_logentries();
     return test_encode_decode(&mut dec, msgs);
+}
+
+#[test]
+fn chwrapper_encode_decode() -> Result<(), Box<dyn Error>> {
+    let hsks = gen_handshakes();
+    let hsks_wrapped: Vec<CHWrapper> = hsks.into_iter().map(|h| CHWrapper::Handshake(h.clone())).collect();
+    let cmds = gen_commands();
+    let cmds_wrapped: Vec<CHWrapper> = cmds.into_iter().map(|c| CHWrapper::Command(c.clone())).collect();
+    let mut dec_hsk = CHDecoder::Handshake(Vec::with_capacity(64));
+    let mut dec_cmd = CHDecoder::Command(CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN));
+    test_encode_decode(&mut dec_hsk, &hsks_wrapped)?;
+    return test_encode_decode(&mut dec_cmd, &cmds_wrapped);
 }
 
 // =================================================================================================
@@ -714,7 +738,7 @@ fn parse_fail_with_cobs_tamper() -> Result<(), Box<dyn Error>> {
 /// versions between client and server. Handshakes must remain unchanged
 /// These tests attempt to detect if anything is ever inadvertantly impacted
 #[test]
-fn handshake_remains_unchanged() -> Result<(), Box<dyn Error>>{
+fn handshake_remains_unchanged() -> Result<(), Box<dyn Error>> {
     // version_numbers, encoded_bytes
     // NOTE: All must end with PROTOCOL_INVALID
     // NOTE: PROTOCOL_INVLAID must remain 0, thus it is hard-coded here
@@ -740,7 +764,7 @@ fn handshake_remains_unchanged() -> Result<(), Box<dyn Error>>{
         ),
         (vec![828434934, 0], vec![0xF6, 0xE9, 0x60, 0x31, 0, 0, 0, 0]),
     ];
-    
+
     // Check handshake encoding
     println!("Testing handshake creation");
     for (versions, expected_bytes) in pairs {
@@ -756,13 +780,13 @@ fn handshake_remains_unchanged() -> Result<(), Box<dyn Error>>{
     for (expected_versions, bytes) in pairs {
         println!("Decoding: {:?}", bytes);
         let mut dec: Vec<u8> = Vec::with_capacity(64);
-        for i in 0..bytes.len(){
+        for i in 0..bytes.len() {
             let b = bytes[i];
             match Handshake::parse(&mut dec, &b)? {
                 None => {
                     // Should get Ok(None) until all bytes have been parsed
                     assert_ne!(i, bytes.len() - 1);
-                },
+                }
                 Some(actual_verions) => {
                     // After last byte, expect versions
                     assert_eq!(i, bytes.len() - 1);
@@ -776,7 +800,7 @@ fn handshake_remains_unchanged() -> Result<(), Box<dyn Error>>{
 
 /// Sanity check handshake constants. These rules must never change!!!
 #[test]
-fn handshake_constants_valid(){
+fn handshake_constants_valid() {
     assert_eq!(PROTOCOL_INVALID, 0u32);
     assert_ne!(PROTOCOL_VERSION, PROTOCOL_INVALID);
 }
@@ -784,7 +808,7 @@ fn handshake_constants_valid(){
 /// Make sure handshake creation always adds PROTOCOL_INVALID as a terminator even if it wasn't
 /// explicitly provided in the input list of versions
 #[test]
-fn handshake_includes_terminator() -> Result<(), Box<dyn Error>>{
+fn handshake_includes_terminator() -> Result<(), Box<dyn Error>> {
     // Ensure each of the following inputs to encode result in PROTOCOL_INVALID being included in
     // the output bytes whether or not it was explicitly included
     let inputs: &[Vec<u32>] = &[
@@ -792,24 +816,24 @@ fn handshake_includes_terminator() -> Result<(), Box<dyn Error>>{
         vec![PROTOCOL_INVALID],
         vec![PROTOCOL_VERSION],
         vec![PROTOCOL_VERSION, PROTOCOL_INVALID],
-        vec![PROTOCOL_VERSION+1, PROTOCOL_VERSION],
-        vec![PROTOCOL_VERSION+1, PROTOCOL_VERSION, PROTOCOL_INVALID]
+        vec![PROTOCOL_VERSION + 1, PROTOCOL_VERSION],
+        vec![PROTOCOL_VERSION + 1, PROTOCOL_VERSION, PROTOCOL_INVALID],
     ];
     for versions in inputs {
         println!("Checking {:?}", versions);
         let mut buffer: VecDeque<u8> = VecDeque::with_capacity(64);
         let len = Handshake(versions.clone()).encode(&mut buffer)?;
         let bytes = &buffer.make_contiguous()[0..len];
-        let exp_len = if versions.last().is_some_and(|it| *it == PROTOCOL_INVALID){
+        let exp_len = if versions.last().is_some_and(|it| *it == PROTOCOL_INVALID) {
             versions.len() * 4
         } else {
             (versions.len() + 1) * 4
         };
         assert_eq!(len, exp_len);
-        assert_eq!(bytes[len-1], 0u8);
-        assert_eq!(bytes[len-2], 0u8);
-        assert_eq!(bytes[len-3], 0u8);
-        assert_eq!(bytes[len-4], 0u8);
+        assert_eq!(bytes[len - 1], 0u8);
+        assert_eq!(bytes[len - 2], 0u8);
+        assert_eq!(bytes[len - 3], 0u8);
+        assert_eq!(bytes[len - 4], 0u8);
     }
     return Ok(());
 }
@@ -819,13 +843,14 @@ fn handshake_includes_terminator() -> Result<(), Box<dyn Error>>{
 #[test]
 fn handshake_single_terminator() -> Result<(), Box<dyn Error>> {
     let mut buffer: VecDeque<u8> = VecDeque::with_capacity(64);
-    let len = Handshake(vec![PROTOCOL_VERSION, PROTOCOL_INVALID, PROTOCOL_INVALID]).encode(&mut buffer)?;
+    let len = Handshake(vec![PROTOCOL_VERSION, PROTOCOL_INVALID, PROTOCOL_INVALID])
+        .encode(&mut buffer)?;
     let bytes = &buffer.make_contiguous()[0..len];
     assert_eq!(len, 8);
-    assert_eq!(bytes[len-1], 0u8);
-    assert_eq!(bytes[len-2], 0u8);
-    assert_eq!(bytes[len-3], 0u8);
-    assert_eq!(bytes[len-4], 0u8);
+    assert_eq!(bytes[len - 1], 0u8);
+    assert_eq!(bytes[len - 2], 0u8);
+    assert_eq!(bytes[len - 3], 0u8);
+    assert_eq!(bytes[len - 4], 0u8);
     return Ok(());
 }
 
@@ -841,7 +866,10 @@ fn crc_calc() {
     assert_eq!(ccitt_false(&[0]), 0xE1F0);
     assert_eq!(ccitt_false(&[0xFF]), 0xFF00);
     assert_eq!(ccitt_false(&[0x12, 0x34, 0x56, 0x78]), 0x30EC);
-    assert_eq!(ccitt_false(&[0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8]), 0x4792);
+    assert_eq!(
+        ccitt_false(&[0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8]),
+        0x4792
+    );
 }
 
 // =================================================================================================

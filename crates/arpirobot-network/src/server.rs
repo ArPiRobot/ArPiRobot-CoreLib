@@ -69,9 +69,9 @@
 //!       that port
 //!     - Data queued to be written to each client will be written
 
-use crate::protocol::{Encode, Handshake, PROTOCOL_INVALID, PROTOCOL_VERSION};
+use crate::protocol::{CHWrapper, Encode, Handshake, PROTOCOL_INVALID, PROTOCOL_VERSION};
 use crate::server_ports::{
-    CHWrapper, CommandPort, ControllerPort, LogPort, NetTablePort, ServerPort, ServerTcpPort, ServerUdpPort,
+    CommandPort, ControllerPort, LogPort, NetTablePort, ServerPort, ServerTcpPort, ServerUdpPort,
 };
 use crate::{Command, LogEntry, NtPair};
 use log::{debug, error, info, warn};

@@ -1,8 +1,6 @@
 use crate::{
-    Command, LogEntry, NtPair,
-    protocol::{
-        CRC_LEN, ControllerData, Encode, EncodeError, Handshake, MAX_MSG_LEN, Message, Parse,
-        ParseError,
+    LogEntry, NtPair, protocol::{
+        CHDecoder, CHWrapper, CRC_LEN, ControllerData, Encode, EncodeError, MAX_MSG_LEN, Message, Parse, ParseError,
     },
 };
 use cobs::CobsDecoderOwned;
@@ -11,7 +9,6 @@ use mio::{
     Interest, Registry, Token, Waker,
     net::{TcpListener, TcpStream, UdpSocket},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     io::{IoSlice, Read, Write},
@@ -641,51 +638,6 @@ impl ServerPort<ControllerData> for ControllerPort {
 // =================================================================================================
 // Command Port
 // =================================================================================================
-
-/// Command port parse implementation will need multiple decoders depending on message type
-pub enum CHDecoder {
-    Handshake(Vec<u8>),
-    Command(CobsDecoderOwned),
-}
-
-/// Command port needs to work with either command or handshake message types
-#[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
-pub enum CHWrapper {
-    Command(Command),
-    Handshake(Handshake),
-}
-impl Parse for CHWrapper {
-    type DecoderType = CHDecoder;
-    fn parse(dec: &mut CHDecoder, b: &u8) -> Result<Option<Self>, ParseError> {
-        match dec {
-            CHDecoder::Command(dec) => match Command::parse(dec, b) {
-                Ok(None) => return Ok(None),
-                Ok(Some(cmd)) => return Ok(Some(CHWrapper::Command(cmd))),
-                Err(e) => return Err(e),
-            },
-            CHDecoder::Handshake(dec) => match Handshake::parse(dec, b) {
-                Ok(None) => return Ok(None),
-                Ok(Some(hsk)) => return Ok(Some(CHWrapper::Handshake(hsk))),
-                Err(e) => return Err(e),
-            },
-        };
-    }
-    fn reset(dec: &mut CHDecoder) {
-        match dec {
-            CHDecoder::Handshake(dec) => Handshake::reset(dec),
-            CHDecoder::Command(dec) => Command::reset(dec),
-        }
-    }
-}
-impl Encode for CHWrapper {
-    fn encode(&self, dest: &mut VecDeque<u8>) -> Result<usize, EncodeError> {
-        match self {
-            CHWrapper::Command(cmd) => return cmd.encode(dest),
-            CHWrapper::Handshake(hsk) => return hsk.encode(dest),
-        }
-    }
-}
-impl Message for CHWrapper {}
 
 pub struct CommandPort {
     tcp: TcpPortInternal<CHWrapper>,
