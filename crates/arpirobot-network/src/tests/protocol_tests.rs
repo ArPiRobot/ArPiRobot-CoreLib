@@ -4,9 +4,9 @@ use rand::{Rng, RngExt, SeedableRng, distr::{Distribution, StandardUniform, Unif
 use std::{error::Error, sync::OnceLock};
 use bitvec::prelude::*;
 
-// =============================================================================================
+// =================================================================================================
 // Enable enum value selection for unit testing
-// =============================================================================================
+// =================================================================================================
 
 impl Distribution<DpadDirection> for StandardUniform {
     fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> DpadDirection {
@@ -78,11 +78,11 @@ impl Distribution<LogLevel> for StandardUniform {
     }
 }
 
-// =============================================================================================
+// =================================================================================================
 
-// =============================================================================================
+// =================================================================================================
 // Raw messages used to encode/decode raw bytes for unit testing only (no serialization)
-// =============================================================================================
+// =================================================================================================
 
 /// Raw data not encoded as a message type for unit testing
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
@@ -133,11 +133,11 @@ impl Encode for RawMessage {
 }
 impl Message for RawMessage {}
 
-// =============================================================================================
+// =================================================================================================
 
-// =============================================================================================
+// =================================================================================================
 // Test message generation
-// =============================================================================================
+// =================================================================================================
 
 const RAW_DATA_LEN: usize = 100;
 const NUM_RANDOM_MSGS: usize = 50;
@@ -283,11 +283,11 @@ fn gen_logentries() -> &'static [LogEntry; NUM_RANDOM_MSGS] {
     });
 }
 
-// =============================================================================================
+// =================================================================================================
 
-// =============================================================================================
+// =================================================================================================
 // Equality comparison test cases
-// =============================================================================================
+// =================================================================================================
 
 /// Test equality comparison for a given message type as other tests rely on it working
 fn test_equality<MsgType: Message>(messages: &[MsgType]) -> Result<(), Box<dyn Error>> {
@@ -349,12 +349,12 @@ fn log_entry_equality() -> Result<(), Box<dyn Error>> {
     return test_equality(msgs);
 }
 
-// =============================================================================================
+// =================================================================================================
 
 
-// =============================================================================================
+// =================================================================================================
 // Message encode / decode test cases
-// =============================================================================================
+// =================================================================================================
 
 /// Test Encode / Decode of a given message type
 fn test_encode_decode<MsgType: Message>(
@@ -433,32 +433,269 @@ fn command_encode_decode() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn test_encode_decode_ntpair() -> Result<(), Box<dyn Error>> {
+fn nt_pair_encode_decode() -> Result<(), Box<dyn Error>> {
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
     let msgs = gen_ntpairs();
     return test_encode_decode(&mut dec, msgs);
 }
 
 #[test]
-fn test_encode_decode_logentry() -> Result<(), Box<dyn Error>> {
+fn log_entry_encode_decode() -> Result<(), Box<dyn Error>> {
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
     let msgs = gen_logentries();
     return test_encode_decode(&mut dec, msgs);
 }
 
-// =============================================================================================
+// =================================================================================================
 
-// =============================================================================================
+// =================================================================================================
 // Frame creation failure cases
-// =============================================================================================
+// =================================================================================================
+
+#[test]
+fn encode_pass_zero_length() -> Result<(), Box<dyn Error>> {
+    let data = vec![0u8; 0];
+    let mut frame = [0u8; MAX_FRAME_LEN];
+    let frame_size = create_frame(&mut frame, &data)?;
+    // Even if input message is zero lenght, a crc will be calculated and appended
+    // Thus, the actual data is 2 bytes not 0, so there will be the typical 1 byte overhead
+    // [FRAME_DELIM, POINTER, CRC, CRC, FRAME_DELIM]
+    // Since the CRC is known to be 0xFFFF (thus both bytes 0xFF) as long as the delimiter byte is
+    // not 0xFF, POINTER will be 3 (past the end of the message)
+    assert_eq!(frame_size, 5usize);
+    assert_ne!(FRAME_DELIM, 0xFF);
+    assert_eq!(&frame[0..frame_size], vec![FRAME_DELIM, 3, 0xFF, 0xFF, FRAME_DELIM]);
+    return Ok(());
+}
+
+#[test]
+fn encode_pass_max_len() -> Result<(), Box<dyn Error>> {
+    let mut data = vec![0u8; MAX_MSG_LEN];
+    let mut frame = vec![0u8; MAX_FRAME_LEN];
+    let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+    rng.fill(&mut data);
+    let frame_size = create_frame(&mut frame, &data)?;
+    assert_ne!(frame_size, 0);
+    assert!(frame_size > MAX_MSG_LEN); // Will be at least 1 overhead  byte per 254 data bytes
+    assert!(frame_size < MAX_FRAME_LEN);
+    assert_eq!(frame[0], FRAME_DELIM);
+    assert_eq!(frame[frame_size - 1], FRAME_DELIM);
+    return Ok(());
+}
+
+#[test]
+fn encode_fail_too_long() -> Result<(), Box<dyn Error>> {
+    let mut data = vec![0u8; MAX_MSG_LEN+1];
+    let mut frame = vec![0u8; MAX_FRAME_LEN];
+    let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+    rng.fill(&mut data);
+    let ret = create_frame(&mut frame, &data);
+    assert!(matches!(ret, Err(EncodeError::MessageTooLongError)));
+    return Ok(());
+}
+
+#[test]
+fn encode_fail_dest_too_small() -> Result<(), Box<dyn Error>> { 
+    let mut data = vec![0u8; 100];
+    let mut frame = vec![0u8; 100]; // Will be at least 1 overhead byte, so same size as data is too
+                                    // small to be able to encode the frame
+    let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+    rng.fill(&mut data);
+    let ret = create_frame(&mut frame, &data);
+    assert!(matches!(ret, Err(EncodeError::DestBufTooSmallError)));
+    return Ok(());
+}
+
+// =================================================================================================
+
+// =================================================================================================
+// Frame parse failure cases
+// =================================================================================================
+
+fn make_parse_case_frame<const N: usize>() -> Vec<u8> {
+    let mut data = vec![0u8; N];
+    let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+    rng.fill(&mut data);
+    let mut frame = vec![0u8; MAX_FRAME_LEN];
+    let frame_size = create_frame(&mut frame, &data).unwrap();
+    assert_ne!(frame_size, 0);
+    frame.resize(frame_size, 0);
+    return frame;
+}
+
+#[test]
+fn parse_pass_zero_length_message() -> Result<(), Box<dyn Error>> {
+    let frame = make_parse_case_frame::<0>();
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    for i in 0..frame.len() {
+        let b = frame[i];
+        let res = parse_frame_byte(&mut dec, &b);
+        // Since the message is zero bytes (frame is just delimiters, overhead, and CRC)
+        // Even once fully parsed this will still return Ok(0) since there is not actually a message
+        // to handle. The point is that it doesn't return an error
+        assert!(matches!(res, Ok(0)));
+    }
+    return Ok(());
+}
+
+#[test]
+fn parse_pass_max_length_message() -> Result<(), Box<dyn Error>> {
+    let frame = make_parse_case_frame::<MAX_MSG_LEN>();
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    for i in 0..frame.len() {
+        let b = frame[i];
+        let res = parse_frame_byte(&mut dec, &b);
+        if i == frame.len() - 1 {
+            assert!(matches!(res, Ok(n) if n != 0));
+        } else {
+            assert!(matches!(res, Ok(0)));
+        }
+    }
+    return Ok(());
+}
 
 
+#[test]
+fn parse_fail_too_long() -> Result<(), Box<dyn Error>> {
+    // Manually create a too long frame (create_frame should refuse to do so)
+    let mut data = vec![0u8; MAX_MSG_LEN+1];
+    let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+    rng.fill(&mut data);
+    let mut frame = [0u8; calc_max_frame_len(MAX_MSG_LEN+1)];
+    frame[0] = FRAME_DELIM;
+    let mut enc = CobsEncoder::new(&mut frame[1..]);
+    enc.push(&data)?;
+    let crc: u16 = 0xFFFF;
+    enc.push(&crc.to_le_bytes())?; // Fake CRC (should fail before checking this value anyway)
+    let frame_size = enc.finalize() + 2;
+    frame[frame_size-1] = FRAME_DELIM;
 
-// =============================================================================================
+    // Make sure too long error if the cobs decoder buffer is too small
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    for i in 0..frame_size {
+        let b = frame[i];
+        let res = parse_frame_byte(&mut dec, &b);
+        if i == frame_size - 2 {
+            // Should exceed the decoder's buffer here since this will be a data byte not a
+            // delimiter byte in this case
+            assert!(matches!(res, Err(ParseError::MessageTooLongError)));
+        } else if i == frame_size - 1 {
+            // Will get an error about invalid cobs frame since buffer was full which becomes an
+            // integrity error after we get the too long error. this is intended as if such a
+            // message is recieved it almost always means somthing was corrupted during transmit
+            assert!(matches!(res, Err(ParseError::MessageIntegrityError)));
+        }else {
+            assert!(matches!(res, Ok(0)));
+        }
+    }
 
-// TODO: Encode failure with too long
-// TODO: Decode failure with CRC tampering
-// TODO: Decode failure with too long
+    // Also make sure it fails if the decoder is large enough, but MAX_MSG_LEN is exceeded
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + 1 + CRC_LEN); // This is technically large enough
+    for i in 0..frame_size {
+        let b = frame[i];
+        let res = parse_frame_byte(&mut dec, &b);
+        if i == frame_size - 1 {
+            // Get this only on the last byte since the buffer should be large enough
+            assert!(matches!(res, Err(ParseError::MessageTooLongError)));
+        }else {
+            assert!(matches!(res, Ok(0)));
+        }
+    }
+    return Ok(());
+}
+
+#[test]
+fn parse_pass_zero_payload_message() -> Result<(), Box<dyn Error>> {
+    let frame: Vec<u8> = vec![FRAME_DELIM, FRAME_DELIM];
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    for i in 0..frame.len() {
+        let b = frame[i];
+        let res = parse_frame_byte(&mut dec, &b);
+        // Zero length messages should be ignored without error
+        assert!(matches!(res, Ok(0)));
+    }
+    return Ok(());
+}
+
+#[test]
+fn parse_fail_small_payload_message() -> Result<(), Box<dyn Error>> {
+    let frame: Vec<u8> = vec![FRAME_DELIM, FRAME_DELIM ^ 0xFF, FRAME_DELIM];
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    for i in 0..frame.len() {
+        let b = frame[i];
+        let res = parse_frame_byte(&mut dec, &b);
+        if i == frame.len() - 1 {
+            // Will fail to valdiate CRC because message has too few bytes to contain a CRC but had
+            // more than zero bytes
+            assert!(matches!(res, Err(ParseError::MessageIntegrityError)));
+        } else {
+            // Should not fail until full message is parsed
+            assert!(matches!(res, Ok(0)));
+        }
+    }
+    return Ok(());
+}
+
+#[test]
+fn parse_fail_with_crc_tamper() -> Result<(), Box<dyn Error>> {
+    let mut frame = make_parse_case_frame::<100>();
+    let crc_pos = frame.len() - 2; // Last byte is FRAME_DELIM, next to last is part of CRC
+    frame[crc_pos] ^= 0xFF;
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    for i in 0..frame.len() {
+        let b = frame[i];
+        let res = parse_frame_byte(&mut dec, &b);
+        if i == frame.len() - 1 {
+            assert!(matches!(res, Err(ParseError::MessageIntegrityError)));
+        } else {
+            // Should not fail until full message is parsed
+            assert!(matches!(res, Ok(0)));
+        }
+    }
+    return Ok(());
+}
+
+#[test]
+fn parse_fail_with_cobs_tamper() -> Result<(), Box<dyn Error>> {
+    // Manually make a frame so we can know exactly where the first FRAME_DELIM byte is
+    let mut data = vec![0u8; 100];
+    let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
+    rng.fill(&mut data);
+    for it in data.iter_mut() {
+        if *it == FRAME_DELIM {
+            *it = FRAME_DELIM ^ 0xFF;
+        }
+    }
+    let delim_pos = 10; // Keep this under 253 (not 254 in this case b/c we need to add 1 below)
+    data[delim_pos] = FRAME_DELIM;
+    let mut frame = [0u8; MAX_FRAME_LEN];
+    let frame_size = create_frame(&mut frame, &data)?;
+   
+    // Index 0 will be a FRAM_DELIM
+    // Index 1 will be the offset to the next delimiter, which we know is before byte 254 because it
+    // is placed at a fixed position above. This means if we modify the value, the decoder should
+    // encounter an illegal frame where the offset is too far breaking reconstruction of the rest of
+    // the data frame and eventually leading to a second FRAME_DELIM being seen. This causes an
+    // InvalidFrame error with the decoder, which is expected to be treated as a message integrity
+    // error (as the assumption is that a legal message was sent but became corrupted)
+    frame[1] += 1;  // Add 1 to the offset messing up the rest of the frame
+
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+    for i in 0..frame_size {
+        let b = frame[i];
+        let res = parse_frame_byte(&mut dec, &b);
+        if res.is_err() {
+            // First error is integrity error from when decoder hits something illegal
+            assert!(matches!(res, Err(ParseError::MessageIntegrityError)));
+            return Ok(());
+        }  
+    }
+    assert!(false); // Never got an error
+    unreachable!("See above assert");
+}
+
+// =================================================================================================
+
 // TODO: Decode failure with modified/illegal COBS but re-written CRC
 // TODO: Encode failures with too many axes or buttons leading to too large message
 // TODO: Make some / most of this code shared for different message types?

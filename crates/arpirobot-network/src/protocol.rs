@@ -219,7 +219,6 @@ pub trait Parse {
 ///     buffer.
 ///     false otherwise
 fn parse_frame_byte(dec: &mut CobsDecoderOwned, b: &u8) -> Result<usize, ParseError> {
-    // TODO: Handle message frame too long
     // xor would be required if FRAME_DELIM were not 0x00. Implement to support that.
     // The compiler will optimize this away if FRAME_DELIM is a constant 0x00
     match dec.feed(b ^ FRAME_DELIM) {
@@ -230,6 +229,14 @@ fn parse_frame_byte(dec: &mut CobsDecoderOwned, b: &u8) -> Result<usize, ParseEr
         }
         Err(cobs::DecodeError::TargetBufTooSmall) => return Err(ParseError::MessageTooLongError),
         Ok(Some(n)) => {
+            if n > MAX_MSG_LEN + CRC_LEN {
+                // Would only ever get here if the cobs decoder had an oversized buffer (larger than
+                // MAX_MSG_LEN + CRC_LEN) so parsing continued even once the message exceeded the
+                // legal size. Since this cannot be detected during parsing, detect it here instead
+                // and refuse to report a message longer than the max size as this could break
+                // assumptions made elsewhere such as buffer sizes, memory requirements, etc
+                return Err(ParseError::MessageTooLongError);
+            }
             // Got a frame of size n bytes
             if n < CRC_LEN {
                 // Not enough bytes for a CRC
