@@ -162,11 +162,12 @@ pub const CRC_LEN: usize = 2;
 /// Return:
 ///     Calculated CRC of the given data
 fn ccitt_false(data: &[u8]) -> u16 {
-    let mut crc = 0xFFFF;
+    let mut crc: u16 = 0xFFFF;
     for b in data {
         for i in 0..8 {
             let bit: u8 = ((b >> (7 - i) & 1) == 1) as u8;
             let c15 = ((crc >> 15 & 1) == 1) as u8;
+            crc <<= 1;
             if c15 ^ bit != 0 {
                 crc ^= 0x1021;
             }
@@ -490,6 +491,10 @@ impl Encode for Handshake {
         for version in all_versions {
             dest.extend(version.to_le_bytes());
             written += 4;
+            // Write nothing further after the first PROTOCOL_INVALID
+            if *version == PROTOCOL_INVALID {
+                break;
+            }
         }
         return Ok(written);
     }

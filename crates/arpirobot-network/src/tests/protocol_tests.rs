@@ -1,8 +1,11 @@
-
 use super::*;
-use rand::{Rng, RngExt, SeedableRng, distr::{Distribution, StandardUniform, Uniform}, rngs::StdRng};
-use std::{error::Error, sync::OnceLock};
 use bitvec::prelude::*;
+use rand::{
+    Rng, RngExt, SeedableRng,
+    distr::{Distribution, StandardUniform, Uniform},
+    rngs::StdRng,
+};
+use std::{error::Error, sync::OnceLock};
 
 // =================================================================================================
 // Enable enum value selection for unit testing
@@ -20,7 +23,7 @@ impl Distribution<DpadDirection> for StandardUniform {
             6 => DpadDirection::NorthEast,
             7 => DpadDirection::SouthWest,
             8 => DpadDirection::SouthEast,
-            DpadDirection::COUNT.. => unreachable!("Not a legal enum value")
+            DpadDirection::COUNT.. => unreachable!("Not a legal enum value"),
         }
     }
 }
@@ -41,8 +44,8 @@ fn rand_string<R: Rng + ?Sized>(rng: &mut R, min_len: usize, max_len: usize) -> 
     let ascii_printable = Uniform::new_inclusive(b' ', b'~').unwrap();
     let len = rng.random_range(min_len..max_len);
     let s: String = (0..len)
-            .map(|_| ascii_printable.sample(rng) as char)
-            .collect();
+        .map(|_| ascii_printable.sample(rng) as char)
+        .collect();
     return s;
 }
 
@@ -60,7 +63,7 @@ impl Distribution<NtValue> for StandardUniform {
             1 => NtValue::Float(rng.random()),
             2 => NtValue::String(rand_string(rng, 1, 100)),
             3 => NtValue::Raw(rand_data(rng, 1, 100)),
-            NtValue::COUNT.. => unreachable!("Not a legal enum value")
+            NtValue::COUNT.. => unreachable!("Not a legal enum value"),
         }
     }
 }
@@ -73,7 +76,7 @@ impl Distribution<LogLevel> for StandardUniform {
             2 => LogLevel::Info,
             3 => LogLevel::Debug,
             4 => LogLevel::Trace,
-            NtValue::COUNT.. => unreachable!("Not a legal enum value")
+            NtValue::COUNT.. => unreachable!("Not a legal enum value"),
         }
     }
 }
@@ -198,7 +201,7 @@ fn gen_controller_data() -> &'static [ControllerData; NUM_RANDOM_MSGS] {
             let mut btns: BitVec<u8, Lsb0> = bitvec![u8, Lsb0; 0; num_btns];
             rng.fill(btns.as_raw_mut_slice());
             let mut dpads: Vec<DpadDirection> = vec![DpadDirection::Center; num_dpads];
-            dpads.fill_with(||rng.random());
+            dpads.fill_with(|| rng.random());
             assert_eq!(axes.len(), num_axes);
             assert_eq!(btns.len(), num_btns);
             assert_eq!(dpads.len(), num_dpads);
@@ -235,23 +238,20 @@ fn gen_handshakes() -> &'static [Handshake; NUM_RANDOM_MSGS] {
             assert_eq!(versions.len(), num_versions);
             assert!(!versions.contains(&PROTOCOL_INVALID));
             versions.push(PROTOCOL_INVALID);
-            assert_eq!(versions.len(), num_versions+1);
+            assert_eq!(versions.len(), num_versions + 1);
             assert!(versions.contains(&PROTOCOL_INVALID));
             Handshake(versions)
         })
     });
-
 }
 
 /// Generate command messages
 fn gen_commands() -> &'static [Command; Command::COUNT] {
     static ENV: OnceLock<[Command; Command::COUNT]> = OnceLock::new();
     return ENV.get_or_init(|| {
-        core::array::from_fn(|idx| {
-            match Command::try_from(idx) {
-                Ok(cmd) => cmd,
-                Err(_) => panic!("Attempted to create illegal command"),
-            }
+        core::array::from_fn(|idx| match Command::try_from(idx) {
+            Ok(cmd) => cmd,
+            Err(_) => panic!("Attempted to create illegal command"),
         })
     });
 }
@@ -264,7 +264,10 @@ fn gen_ntpairs() -> &'static [NtPair; NUM_RANDOM_MSGS] {
         core::array::from_fn(|_| {
             let key = rand_string(&mut rng, 2, 30);
             let value: NtValue = rng.random();
-            NtPair{key: key, value: value}
+            NtPair {
+                key: key,
+                value: value,
+            }
         })
     });
 }
@@ -278,7 +281,11 @@ fn gen_logentries() -> &'static [LogEntry; NUM_RANDOM_MSGS] {
             let level: LogLevel = rng.random();
             let source = rand_string(&mut rng, 2, 16);
             let message = rand_string(&mut rng, 4, 100);
-            LogEntry { level: level, target: source, message: message }
+            LogEntry {
+                level: level,
+                target: source,
+                message: message,
+            }
         })
     });
 }
@@ -351,7 +358,6 @@ fn log_entry_equality() -> Result<(), Box<dyn Error>> {
 
 // =================================================================================================
 
-
 // =================================================================================================
 // Message encode / decode test cases
 // =================================================================================================
@@ -373,7 +379,7 @@ fn test_encode_decode<MsgType: Message>(
         let dec_msg: MsgType;
         MsgType::reset(dec);
         for i in 0..frame_len {
-            let Some(b) = dest.pop_front() else { 
+            let Some(b) = dest.pop_front() else {
                 assert!(false);
                 unreachable!("See assert false above");
             };
@@ -464,7 +470,10 @@ fn encode_pass_zero_length() -> Result<(), Box<dyn Error>> {
     // not 0xFF, POINTER will be 3 (past the end of the message)
     assert_eq!(frame_size, 5usize);
     assert_ne!(FRAME_DELIM, 0xFF);
-    assert_eq!(&frame[0..frame_size], vec![FRAME_DELIM, 3, 0xFF, 0xFF, FRAME_DELIM]);
+    assert_eq!(
+        &frame[0..frame_size],
+        vec![FRAME_DELIM, 3, 0xFF, 0xFF, FRAME_DELIM]
+    );
     return Ok(());
 }
 
@@ -485,7 +494,7 @@ fn encode_pass_max_len() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn encode_fail_too_long() -> Result<(), Box<dyn Error>> {
-    let mut data = vec![0u8; MAX_MSG_LEN+1];
+    let mut data = vec![0u8; MAX_MSG_LEN + 1];
     let mut frame = vec![0u8; MAX_FRAME_LEN];
     let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
     rng.fill(&mut data);
@@ -495,10 +504,10 @@ fn encode_fail_too_long() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn encode_fail_dest_too_small() -> Result<(), Box<dyn Error>> { 
+fn encode_fail_dest_too_small() -> Result<(), Box<dyn Error>> {
     let mut data = vec![0u8; 100];
     let mut frame = vec![0u8; 100]; // Will be at least 1 overhead byte, so same size as data is too
-                                    // small to be able to encode the frame
+    // small to be able to encode the frame
     let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
     rng.fill(&mut data);
     let ret = create_frame(&mut frame, &data);
@@ -554,21 +563,20 @@ fn parse_pass_max_length_message() -> Result<(), Box<dyn Error>> {
     return Ok(());
 }
 
-
 #[test]
 fn parse_fail_too_long() -> Result<(), Box<dyn Error>> {
     // Manually create a too long frame (create_frame should refuse to do so)
-    let mut data = vec![0u8; MAX_MSG_LEN+1];
+    let mut data = vec![0u8; MAX_MSG_LEN + 1];
     let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
     rng.fill(&mut data);
-    let mut frame = [0u8; calc_max_frame_len(MAX_MSG_LEN+1)];
+    let mut frame = [0u8; calc_max_frame_len(MAX_MSG_LEN + 1)];
     frame[0] = FRAME_DELIM;
     let mut enc = CobsEncoder::new(&mut frame[1..]);
     enc.push(&data)?;
     let crc: u16 = 0xFFFF;
     enc.push(&crc.to_le_bytes())?; // Fake CRC (should fail before checking this value anyway)
     let frame_size = enc.finalize() + 2;
-    frame[frame_size-1] = FRAME_DELIM;
+    frame[frame_size - 1] = FRAME_DELIM;
 
     // Make sure too long error if the cobs decoder buffer is too small
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
@@ -584,7 +592,7 @@ fn parse_fail_too_long() -> Result<(), Box<dyn Error>> {
             // integrity error after we get the too long error. this is intended as if such a
             // message is recieved it almost always means somthing was corrupted during transmit
             assert!(matches!(res, Err(ParseError::MessageIntegrityError)));
-        }else {
+        } else {
             assert!(matches!(res, Ok(0)));
         }
     }
@@ -597,7 +605,7 @@ fn parse_fail_too_long() -> Result<(), Box<dyn Error>> {
         if i == frame_size - 1 {
             // Get this only on the last byte since the buffer should be large enough
             assert!(matches!(res, Err(ParseError::MessageTooLongError)));
-        }else {
+        } else {
             assert!(matches!(res, Ok(0)));
         }
     }
@@ -670,7 +678,7 @@ fn parse_fail_with_cobs_tamper() -> Result<(), Box<dyn Error>> {
     data[delim_pos] = FRAME_DELIM;
     let mut frame = [0u8; MAX_FRAME_LEN];
     let frame_size = create_frame(&mut frame, &data)?;
-   
+
     // Index 0 will be a FRAM_DELIM
     // Index 1 will be the offset to the next delimiter, which we know is before byte 254 because it
     // is placed at a fixed position above. This means if we modify the value, the decoder should
@@ -678,7 +686,7 @@ fn parse_fail_with_cobs_tamper() -> Result<(), Box<dyn Error>> {
     // the data frame and eventually leading to a second FRAME_DELIM being seen. This causes an
     // InvalidFrame error with the decoder, which is expected to be treated as a message integrity
     // error (as the assumption is that a legal message was sent but became corrupted)
-    frame[1] += 1;  // Add 1 to the offset messing up the rest of the frame
+    frame[1] += 1; // Add 1 to the offset messing up the rest of the frame
 
     let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
     for i in 0..frame_size {
@@ -688,7 +696,7 @@ fn parse_fail_with_cobs_tamper() -> Result<(), Box<dyn Error>> {
             // First error is integrity error from when decoder hits something illegal
             assert!(matches!(res, Err(ParseError::MessageIntegrityError)));
             return Ok(());
-        }  
+        }
     }
     assert!(false); // Never got an error
     unreachable!("See above assert");
@@ -696,7 +704,144 @@ fn parse_fail_with_cobs_tamper() -> Result<(), Box<dyn Error>> {
 
 // =================================================================================================
 
-// TODO: Decode failure with modified/illegal COBS but re-written CRC
-// TODO: Encode failures with too many axes or buttons leading to too large message
-// TODO: Make some / most of this code shared for different message types?
-// TODO: Some known pattern tests to validate things like CRCs being added?
+// =================================================================================================
+// Misc test cases
+// =================================================================================================
+
+/// Test handshake encoding and parsing work as originally designed
+/// These test cases may not be modified. If they fail, something with handshaking has changed
+/// which will **always** break backwards compatability and the ability to negotiate protocol
+/// versions between client and server. Handshakes must remain unchanged
+/// These tests attempt to detect if anything is ever inadvertantly impacted
+#[test]
+fn handshake_remains_unchanged() -> Result<(), Box<dyn Error>>{
+    // version_numbers, encoded_bytes
+    // NOTE: All must end with PROTOCOL_INVALID
+    // NOTE: PROTOCOL_INVLAID must remain 0, thus it is hard-coded here
+    let pairs: &[(Vec<u32>, Vec<u8>)] = &[
+        (vec![0], vec![0, 0, 0, 0]),
+        (vec![1, 0], vec![1, 0, 0, 0, 0, 0, 0, 0]),
+        (vec![2, 0], vec![2, 0, 0, 0, 0, 0, 0, 0]),
+        (vec![3, 0], vec![3, 0, 0, 0, 0, 0, 0, 0]),
+        (vec![10746, 0], vec![0xFA, 0x29, 0, 0, 0, 0, 0, 0]),
+        (
+            vec![3, 2, 1, 0],
+            vec![3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            vec![10, 8, 7, 6, 1, 0],
+            vec![
+                10, 0, 0, 0, 8, 0, 0, 0, 7, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            vec![10746, 962, 2, 0],
+            vec![0xFA, 0x29, 0, 0, 0xC2, 0x03, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (vec![828434934, 0], vec![0xF6, 0xE9, 0x60, 0x31, 0, 0, 0, 0]),
+    ];
+    
+    // Check handshake encoding
+    println!("Testing handshake creation");
+    for (versions, expected_bytes) in pairs {
+        println!("Encoding: {:?}", versions);
+        let mut buffer: VecDeque<u8> = VecDeque::with_capacity(64);
+        let len = Handshake(versions.clone()).encode(&mut buffer)?;
+        let actual_bytes = &buffer.make_contiguous()[0..len];
+        assert_eq!(actual_bytes, expected_bytes);
+    }
+
+    // Check handshake decoding
+    println!("Testing handshake parsing");
+    for (expected_versions, bytes) in pairs {
+        println!("Decoding: {:?}", bytes);
+        let mut dec: Vec<u8> = Vec::with_capacity(64);
+        for i in 0..bytes.len(){
+            let b = bytes[i];
+            match Handshake::parse(&mut dec, &b)? {
+                None => {
+                    // Should get Ok(None) until all bytes have been parsed
+                    assert_ne!(i, bytes.len() - 1);
+                },
+                Some(actual_verions) => {
+                    // After last byte, expect versions
+                    assert_eq!(i, bytes.len() - 1);
+                    assert_eq!(actual_verions.0, *expected_versions);
+                }
+            }
+        }
+    }
+    return Ok(());
+}
+
+/// Sanity check handshake constants. These rules must never change!!!
+#[test]
+fn handshake_constants_valid(){
+    assert_eq!(PROTOCOL_INVALID, 0u32);
+    assert_ne!(PROTOCOL_VERSION, PROTOCOL_INVALID);
+}
+
+/// Make sure handshake creation always adds PROTOCOL_INVALID as a terminator even if it wasn't
+/// explicitly provided in the input list of versions
+#[test]
+fn handshake_includes_terminator() -> Result<(), Box<dyn Error>>{
+    // Ensure each of the following inputs to encode result in PROTOCOL_INVALID being included in
+    // the output bytes whether or not it was explicitly included
+    let inputs: &[Vec<u32>] = &[
+        vec![],
+        vec![PROTOCOL_INVALID],
+        vec![PROTOCOL_VERSION],
+        vec![PROTOCOL_VERSION, PROTOCOL_INVALID],
+        vec![PROTOCOL_VERSION+1, PROTOCOL_VERSION],
+        vec![PROTOCOL_VERSION+1, PROTOCOL_VERSION, PROTOCOL_INVALID]
+    ];
+    for versions in inputs {
+        println!("Checking {:?}", versions);
+        let mut buffer: VecDeque<u8> = VecDeque::with_capacity(64);
+        let len = Handshake(versions.clone()).encode(&mut buffer)?;
+        let bytes = &buffer.make_contiguous()[0..len];
+        let exp_len = if versions.last().is_some_and(|it| *it == PROTOCOL_INVALID){
+            versions.len() * 4
+        } else {
+            (versions.len() + 1) * 4
+        };
+        assert_eq!(len, exp_len);
+        assert_eq!(bytes[len-1], 0u8);
+        assert_eq!(bytes[len-2], 0u8);
+        assert_eq!(bytes[len-3], 0u8);
+        assert_eq!(bytes[len-4], 0u8);
+    }
+    return Ok(());
+}
+
+/// Ensure PROTOCOL_INVALID is not duplicated as the receiving side may stop processing data as part
+/// of handshakes after it receives the first PROTOCOL_INVALID
+#[test]
+fn handshake_single_terminator() -> Result<(), Box<dyn Error>> {
+    let mut buffer: VecDeque<u8> = VecDeque::with_capacity(64);
+    let len = Handshake(vec![PROTOCOL_VERSION, PROTOCOL_INVALID, PROTOCOL_INVALID]).encode(&mut buffer)?;
+    let bytes = &buffer.make_contiguous()[0..len];
+    assert_eq!(len, 8);
+    assert_eq!(bytes[len-1], 0u8);
+    assert_eq!(bytes[len-2], 0u8);
+    assert_eq!(bytes[len-3], 0u8);
+    assert_eq!(bytes[len-4], 0u8);
+    return Ok(());
+}
+
+/// Check known CRC16-CCITT-FALSE values
+#[test]
+fn crc_calc() {
+    assert_eq!(ccitt_false(&[]), 0xFFFF);
+    println!("{:X?}", "123456789".as_bytes());
+    assert_eq!(ccitt_false("123456789".as_bytes()), 0x29B1);
+    assert_eq!(ccitt_false("A".as_bytes()), 0xB915);
+    assert_eq!(ccitt_false("abc".as_bytes()), 0x514A);
+    assert_eq!(ccitt_false("Hello, World!".as_bytes()), 0x67DA);
+    assert_eq!(ccitt_false(&[0]), 0xE1F0);
+    assert_eq!(ccitt_false(&[0xFF]), 0xFF00);
+    assert_eq!(ccitt_false(&[0x12, 0x34, 0x56, 0x78]), 0x30EC);
+    assert_eq!(ccitt_false(&[0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8]), 0x4792);
+}
+
+// =================================================================================================
