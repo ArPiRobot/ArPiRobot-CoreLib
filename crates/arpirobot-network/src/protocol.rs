@@ -392,14 +392,14 @@ pub fn create_frame(outframe: &mut [u8], inmsg: &[u8]) -> Result<usize, EncodeEr
 fn encode_shared<MsgType: Message>(msg: &MsgType, dest: &mut VecDeque<u8>) -> Result<usize, EncodeError> {
     return ENCODE_BUF.with_borrow_mut(|data| {
         // Serialize message into bytes
-        match postcard::to_slice(msg, data) {
+        let data_slice = match postcard::to_slice(msg, data) {
             Ok(d) => d,
             Err(e) => return Err(EncodeError::SerializeError(e)),
         };
         // Construct frame around message payload data
         return FRAME_BUF.with_borrow_mut(|frame| {
             // For raw message, the data does not need to be serialized before creating a frame
-            let frame_len = create_frame(frame, data)?;
+            let frame_len = create_frame(frame, data_slice)?;
             for i in 0..frame_len {
                 dest.push_back(frame[i]);
             }
@@ -647,8 +647,8 @@ pub enum NtValue {
 /// Net table key/value pair
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct NtPair {
-    key: String,
-    value: NtValue,
+    pub key: String,
+    pub value: NtValue,
 }
 
 impl Parse for NtPair {

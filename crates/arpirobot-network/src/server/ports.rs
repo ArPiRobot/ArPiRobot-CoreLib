@@ -49,7 +49,7 @@ impl<MsgType: Parse> PortReader<MsgType> {
         // a message (in which case the caller is responsible for calling until there is not more
         // data to be read (WouldBlock error)
         loop {
-            if self.start != self.end {
+            if self.start == self.end {
                 // Chunk is empty (nothing left from a previous read). Read more data now
                 match source.read(&mut self.data) {
                     Ok(n) => {
@@ -845,4 +845,8 @@ impl ServerPort<LogEntry> for LogPort {
 }
 
 // =================================================================================================
+
+#[cfg(test)]
+#[path = "../tests/server/ports_tests.rs"]
+mod tests;
 

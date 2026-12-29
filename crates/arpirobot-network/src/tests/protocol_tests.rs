@@ -374,6 +374,8 @@ fn chwrap_equality() -> Result<(), Box<dyn Error>> {
 // Message encode / decode test cases
 // =================================================================================================
 
+// TODO: Test cases to ensure encoding is not excessively large
+
 /// Test Encode / Decode of a given message type
 fn test_encode_decode<MsgType: Message>(
     dec: &mut MsgType::DecoderType,
