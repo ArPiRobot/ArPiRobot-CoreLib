@@ -524,10 +524,10 @@ pub enum DpadDirection {
 /// Controller state message
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct ControllerData {
-    num: u8,
-    axes: Vec<i16>,     // TODO: This is probably inefficient serialization
-    buttons: BitVec<u8, Lsb0>,
-    dpads: Vec<DpadDirection>,
+    pub num: u8,
+    pub axes: Vec<i16>,     // TODO: This is probably inefficient serialization
+    pub buttons: BitVec<u8, Lsb0>,
+    pub dpads: Vec<DpadDirection>,
 }
 
 impl Parse for ControllerData {
@@ -690,9 +690,9 @@ pub enum LogLevel {
 // thus it could change (which would require a protocol version change) unexpectedly
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
-    level: LogLevel,
-    target: String,
-    message: String,
+    pub level: LogLevel,
+    pub target: String,
+    pub message: String,
 }
 
 impl Parse for LogEntry {

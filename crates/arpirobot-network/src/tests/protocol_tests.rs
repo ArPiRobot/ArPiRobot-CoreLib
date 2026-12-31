@@ -1,87 +1,11 @@
+use crate::test_utils::{NUM_RANDOM_MSGS, gen_commands, gen_controller_data, gen_handshakes, gen_logentries, gen_ntpairs};
+
 use super::*;
-use bitvec::prelude::*;
 use rand::{
-    Rng, RngExt, SeedableRng,
-    distr::{Distribution, StandardUniform, Uniform},
+    RngExt, SeedableRng,
     rngs::StdRng,
 };
 use std::{error::Error, sync::OnceLock};
-
-// =================================================================================================
-// Enable enum value selection for unit testing
-// =================================================================================================
-
-impl Distribution<DpadDirection> for StandardUniform {
-    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> DpadDirection {
-        match rng.random_range(0..DpadDirection::COUNT) {
-            0 => DpadDirection::Center,
-            1 => DpadDirection::North,
-            2 => DpadDirection::South,
-            3 => DpadDirection::East,
-            4 => DpadDirection::West,
-            5 => DpadDirection::NorthWest,
-            6 => DpadDirection::NorthEast,
-            7 => DpadDirection::SouthWest,
-            8 => DpadDirection::SouthEast,
-            DpadDirection::COUNT.. => unreachable!("Not a legal enum value"),
-        }
-    }
-}
-
-impl TryFrom<usize> for Command {
-    type Error = ();
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Command::Disable),
-            1 => Ok(Command::Enable),
-            2 => Ok(Command::NetTableSync),
-            Command::COUNT.. => Err(()),
-        }
-    }
-}
-
-fn rand_string<R: Rng + ?Sized>(rng: &mut R, min_len: usize, max_len: usize) -> String {
-    let ascii_printable = Uniform::new_inclusive(b' ', b'~').unwrap();
-    let len = rng.random_range(min_len..max_len);
-    let s: String = (0..len)
-        .map(|_| ascii_printable.sample(rng) as char)
-        .collect();
-    return s;
-}
-
-fn rand_data<R: Rng + ?Sized>(rng: &mut R, min_len: usize, max_len: usize) -> Vec<u8> {
-    let len = rng.random_range(min_len..max_len);
-    let mut data = vec![0u8; len];
-    rng.fill(&mut data);
-    return data;
-}
-
-impl Distribution<NtValue> for StandardUniform {
-    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> NtValue {
-        match rng.random_range(0..NtValue::COUNT) {
-            0 => NtValue::Integer(rng.random()),
-            1 => NtValue::Float(rng.random()),
-            2 => NtValue::String(rand_string(rng, 1, 100)),
-            3 => NtValue::Raw(rand_data(rng, 1, 100)),
-            NtValue::COUNT.. => unreachable!("Not a legal enum value"),
-        }
-    }
-}
-
-impl Distribution<LogLevel> for StandardUniform {
-    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> LogLevel {
-        match rng.random_range(0..NtValue::COUNT) {
-            0 => LogLevel::Error,
-            1 => LogLevel::Warn,
-            2 => LogLevel::Info,
-            3 => LogLevel::Debug,
-            4 => LogLevel::Trace,
-            NtValue::COUNT.. => unreachable!("Not a legal enum value"),
-        }
-    }
-}
-
-// =================================================================================================
 
 // =================================================================================================
 // Raw messages used to encode/decode raw bytes for unit testing only (no serialization)
@@ -136,14 +60,8 @@ impl Encode for RawMessage {
 }
 impl Message for RawMessage {}
 
-// =================================================================================================
-
-// =================================================================================================
-// Test message generation
-// =================================================================================================
 
 const RAW_DATA_LEN: usize = 100;
-const NUM_RANDOM_MSGS: usize = 50;
 
 /// Generate raw messages without delimiters. These are generated once and re-used across each
 /// test case running on random raw messages, but will be re-generated each invocation
@@ -183,109 +101,6 @@ fn gen_raw_data_withdelim() -> &'static [RawMessage; NUM_RANDOM_MSGS] {
             }
             assert!(buf.contains(&FRAME_DELIM));
             RawMessage(buf)
-        })
-    });
-}
-
-/// Generate controller data messages
-fn gen_controller_data() -> &'static [ControllerData; NUM_RANDOM_MSGS] {
-    static ENV: OnceLock<[ControllerData; NUM_RANDOM_MSGS]> = OnceLock::new();
-    return ENV.get_or_init(|| {
-        let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
-        core::array::from_fn(|_| {
-            let num_axes = rng.random_range(3..10);
-            let num_btns = rng.random_range(8..30);
-            let num_dpads = rng.random_range(0..10);
-            let mut axes: Vec<i16> = vec![0i16; num_axes];
-            rng.fill(&mut axes);
-            let mut btns: BitVec<u8, Lsb0> = bitvec![u8, Lsb0; 0; num_btns];
-            rng.fill(btns.as_raw_mut_slice());
-            let mut dpads: Vec<DpadDirection> = vec![DpadDirection::Center; num_dpads];
-            dpads.fill_with(|| rng.random());
-            assert_eq!(axes.len(), num_axes);
-            assert_eq!(btns.len(), num_btns);
-            assert_eq!(dpads.len(), num_dpads);
-            ControllerData {
-                num: rng.random_range(0..=255),
-                axes: axes,
-                buttons: btns,
-                dpads: dpads,
-            }
-        })
-    });
-}
-
-/// Generate handshake messages
-fn gen_handshakes() -> &'static [Handshake; NUM_RANDOM_MSGS] {
-    static ENV: OnceLock<[Handshake; NUM_RANDOM_MSGS]> = OnceLock::new();
-    return ENV.get_or_init(|| {
-        let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
-        core::array::from_fn(|idx| {
-            let num_versions: usize = if idx == 0 {
-                // Ensure only one element with length 0 so there are not identical handshakes
-                0
-            } else {
-                // Pick a random number of versions for other handshakes
-                rng.random_range(1..8)
-            };
-            let mut versions = vec![0u32; num_versions];
-            rng.fill(&mut versions);
-            for it in versions.iter_mut() {
-                if *it == PROTOCOL_INVALID {
-                    *it = PROTOCOL_INVALID + 1;
-                }
-            }
-            assert_eq!(versions.len(), num_versions);
-            assert!(!versions.contains(&PROTOCOL_INVALID));
-            versions.push(PROTOCOL_INVALID);
-            assert_eq!(versions.len(), num_versions + 1);
-            assert!(versions.contains(&PROTOCOL_INVALID));
-            Handshake(versions)
-        })
-    });
-}
-
-/// Generate command messages
-fn gen_commands() -> &'static [Command; Command::COUNT] {
-    static ENV: OnceLock<[Command; Command::COUNT]> = OnceLock::new();
-    return ENV.get_or_init(|| {
-        core::array::from_fn(|idx| match Command::try_from(idx) {
-            Ok(cmd) => cmd,
-            Err(_) => panic!("Attempted to create illegal command"),
-        })
-    });
-}
-
-/// Generate NT messages
-fn gen_ntpairs() -> &'static [NtPair; NUM_RANDOM_MSGS] {
-    static ENV: OnceLock<[NtPair; NUM_RANDOM_MSGS]> = OnceLock::new();
-    return ENV.get_or_init(|| {
-        let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
-        core::array::from_fn(|_| {
-            let key = rand_string(&mut rng, 2, 30);
-            let value: NtValue = rng.random();
-            NtPair {
-                key: key,
-                value: value,
-            }
-        })
-    });
-}
-
-/// Generate log messages
-fn gen_logentries() -> &'static [LogEntry; NUM_RANDOM_MSGS] {
-    static ENV: OnceLock<[LogEntry; NUM_RANDOM_MSGS]> = OnceLock::new();
-    return ENV.get_or_init(|| {
-        let mut rng = StdRng::seed_from_u64(11849302758492014839); // arbitrary seed
-        core::array::from_fn(|_| {
-            let level: LogLevel = rng.random();
-            let source = rand_string(&mut rng, 2, 16);
-            let message = rand_string(&mut rng, 4, 100);
-            LogEntry {
-                level: level,
-                target: source,
-                message: message,
-            }
         })
     });
 }
@@ -615,8 +430,8 @@ fn parse_fail_too_long() -> Result<(), Box<dyn Error>> {
             assert!(matches!(res, Err(ParseError::MessageTooLongError)));
         } else if i == frame_size - 1 {
             // Will get an error about invalid cobs frame since buffer was full which becomes an
-            // integrity error after we get the too long error. this is intended as if such a
-            // message is recieved it almost always means somthing was corrupted during transmit
+            // integrity error after we get the too long error. This is intended as if such a
+            // message is received it almost always means something was corrupted during transmit
             assert!(matches!(res, Err(ParseError::MessageIntegrityError)));
         } else {
             assert!(matches!(res, Ok(0)));
@@ -659,7 +474,7 @@ fn parse_fail_small_payload_message() -> Result<(), Box<dyn Error>> {
         let b = frame[i];
         let res = parse_frame_byte(&mut dec, &b);
         if i == frame.len() - 1 {
-            // Will fail to valdiate CRC because message has too few bytes to contain a CRC but had
+            // Will fail to validate CRC because message has too few bytes to contain a CRC but had
             // more than zero bytes
             assert!(matches!(res, Err(ParseError::MessageIntegrityError)));
         } else {
@@ -736,9 +551,9 @@ fn parse_fail_with_cobs_tamper() -> Result<(), Box<dyn Error>> {
 
 /// Test handshake encoding and parsing work as originally designed
 /// These test cases may not be modified. If they fail, something with handshaking has changed
-/// which will **always** break backwards compatability and the ability to negotiate protocol
+/// which will **always** break backwards compatibility and the ability to negotiate protocol
 /// versions between client and server. Handshakes must remain unchanged
-/// These tests attempt to detect if anything is ever inadvertantly impacted
+/// These tests attempt to detect if anything is ever inadvertently impacted
 #[test]
 fn handshake_remains_unchanged() -> Result<(), Box<dyn Error>> {
     // version_numbers, encoded_bytes
