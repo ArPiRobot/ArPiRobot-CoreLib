@@ -207,4 +207,23 @@ fn port_reader_multi_vector_multi_message() {
     port_reader_test(&mut inputs, &outputs);
 }
 
+
+/// Test port reader reset by reseting between a split message reaed and ensure just get would block
+#[test]
+fn port_reader_reset() {
+    let mut pr = PortReader::<NtPair>::new("test port");
+    let mut dec = CobsDecoderOwned::new(MAX_MSG_LEN + CRC_LEN);
+
+    let msg = test_message!(1);
+    let mut chunks = encode_and_chunk(&msg, 2);
+    assert_eq!(chunks.len(), 2);
+
+    let mut res = pr.read(&mut chunks[0], &mut dec);
+    assert!(matches!(res, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    pr.reset(&mut dec);
+    res = pr.read(&mut chunks[1], &mut dec);
+    assert!(matches!(res, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+}
+
 // =================================================================================================
+
