@@ -1,14 +1,17 @@
 use cobs::CobsDecoderOwned;
+use mio::{Events, Token};
 
 use crate::{
     NtPair, NtValue,
-    protocol::{CRC_LEN, MAX_MSG_LEN, Message},
-    server::ports::PortReader,
+    protocol::{CRC_LEN, Encode, MAX_MSG_LEN, Message},
+    server::ports::{PortReader, PortWriter},
 };
 use std::{
     collections::VecDeque,
+    error::Error,
     io::{self, Cursor, Read},
     ops::{Deref, DerefMut},
+    time::Duration,
 };
 
 pub struct NonBlockingCursor<T>(Cursor<T>);
@@ -207,8 +210,7 @@ fn port_reader_multi_vector_multi_message() {
     port_reader_test(&mut inputs, &outputs);
 }
 
-
-/// Test port reader reset by reseting between a split message reaed and ensure just get would block
+/// Test port reader reset by resetting between a split message read and ensure just get would block
 #[test]
 fn port_reader_reset() {
     let mut pr = PortReader::<NtPair>::new("test port");
@@ -227,3 +229,89 @@ fn port_reader_reset() {
 
 // =================================================================================================
 
+// =================================================================================================
+// Test port writer functionality
+// =================================================================================================
+
+fn port_writer_test(message_sets: Vec<Vec<NtPair>>) -> Result<(), Box<dyn Error>> {
+    let mut expected: Vec<u8> = Vec::new(); // Buffer holding the expected bytes to be written
+    let mut sink: Vec<u8> = Vec::new(); // Buffer the port writer will write into
+    let mut buf: VecDeque<u8> = VecDeque::new();
+
+    let mut poll = mio::Poll::new()?;
+    const TOKEN: Token = Token(1);
+    let mut pw: PortWriter<NtPair> = PortWriter::new("test port", poll.registry(), TOKEN)?;
+    let mut events: Events = Events::with_capacity(1);
+    for msg_set in message_sets {
+        // Queue all messages in the set
+        for msg in msg_set {
+            // Send the message
+            pw.queue_write(&msg)?;
+
+            // Encode the message manually and add it to expected data set
+            msg.encode(&mut buf)?;
+            expected.extend_from_slice(buf.make_contiguous());
+            buf.clear();
+        }
+
+        // Ensure the wbuffer event fired afer queue
+        poll.poll(&mut events, Some(Duration::ZERO))?;
+        assert_eq!(events.iter().next().unwrap().token(), TOKEN);
+
+        // Perform writes for this message set
+        pw.flush_writes(&mut sink)?;
+    }
+
+    // Ensure everything was flushed and matches expected data bytes
+    assert_ne!(sink.len(), 0);
+    assert_eq!(sink.len(), expected.len());
+    assert_eq!(sink, expected);
+    return Ok(());
+}
+
+/// Test queue 1 message before flushing
+#[test]
+fn port_writer_queue_one_flush_once() -> Result<(), Box<dyn Error>> {
+    port_writer_test(vec![vec![test_message!(1)]])?;
+    return Ok(());
+}
+
+/// Test queue multiple messages before flushing once
+#[test]
+fn port_writer_queue_multi_flush_once() -> Result<(), Box<dyn Error>> {
+    port_writer_test(vec![vec![
+        test_message!(1),
+        test_message!(2),
+        test_message!(3),
+    ]])?;
+    return Ok(());
+}
+
+/// Test queue multiple messages across multiple flushes
+#[test]
+fn port_writer_queue_multi_flush_multi() -> Result<(), Box<dyn Error>> {
+    port_writer_test(vec![
+        vec![test_message!(1), test_message!(2), test_message!(3)],
+        vec![test_message!(4), test_message!(5), test_message!(6)],
+        vec![test_message!(7), test_message!(8), test_message!(9)],
+    ])?;
+    return Ok(());
+}
+
+/// Test port writer reset by resetting after a queue and ensure no data is written
+#[test]
+fn port_writer_reset() {
+    let poll = mio::Poll::new().unwrap();
+    const TOKEN: Token = Token(1);
+    let mut pw: PortWriter<NtPair> = PortWriter::new("test port", poll.registry(), TOKEN).unwrap();
+
+    let msg = test_message!(1);
+    pw.queue_write(&msg).unwrap();
+    pw.reset();
+
+    let mut sink: Vec<u8> = Vec::new();
+    pw.flush_writes(&mut sink).unwrap();
+    assert_eq!(sink.len(), 0);
+}
+
+// =================================================================================================
