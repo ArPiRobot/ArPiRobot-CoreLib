@@ -479,6 +479,9 @@ impl<MsgType: Message> UdpPortInternal<MsgType> {
 
 /// Public facing functions both TCP and UDP ports must provide
 pub trait ServerPort<MsgType: Encode> {
+    /// Get this side's ip and port number
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+
     /// Read from this port until a message is found or until there is no more data to read
     fn read(&mut self) -> io::Result<MsgType>;
 
@@ -604,6 +607,10 @@ impl ServerUdpPort<ControllerData> for ControllerPort {
     }
 }
 impl ServerPort<ControllerData> for ControllerPort {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        return self.udp.socket.socket.local_addr();   
+    }
+
     fn read(&mut self) -> io::Result<ControllerData> {
         return self.udp.read(&mut self.dec);
     }
@@ -681,6 +688,9 @@ impl ServerTcpPort<CHWrapper> for CommandPort {
     }
 }
 impl ServerPort<CHWrapper> for CommandPort {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        return self.tcp.listener.local_addr();
+    }
     fn read(&mut self) -> io::Result<CHWrapper> {
         if self.handshake_done {
             return self.tcp.read(&mut self.dec_cmd);
@@ -754,6 +764,9 @@ impl ServerTcpPort<NtPair> for NetTablePort {
     }
 }
 impl ServerPort<NtPair> for NetTablePort {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        return self.tcp.listener.local_addr();
+    }
     fn read(&mut self) -> io::Result<NtPair> {
         return self.tcp.read(&mut self.dec);
     }
@@ -821,6 +834,9 @@ impl ServerTcpPort<LogEntry> for LogPort {
     }
 }
 impl ServerPort<LogEntry> for LogPort {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        return self.tcp.listener.local_addr();
+    }
     fn read(&mut self) -> io::Result<LogEntry> {
         return self.tcp.read(&mut self.dec);
     }

@@ -1,17 +1,12 @@
 use cobs::CobsDecoderOwned;
-use mio::{Events, Token};
+use mio::{Events, Poll, Token};
+use super::*;
 
 use crate::{
-    NtPair, NtValue,
-    protocol::{CRC_LEN, Encode, MAX_MSG_LEN, Message},
-    server::ports::{PortReader, PortWriter},
+    NtPair, NtValue, protocol::{CRC_LEN, Encode, MAX_MSG_LEN, Message}, server::ports::{ControllerPort, PortReader, PortWriter, ServerUdpPort}, test_utils::gen_controller_data,
 };
 use std::{
-    collections::VecDeque,
-    error::Error,
-    io::{self, Cursor, Read},
-    ops::{Deref, DerefMut},
-    time::Duration,
+    collections::VecDeque, error::Error, io::{self, Cursor, Read}, marker::PhantomData, net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket}, ops::{Deref, DerefMut}, str::FromStr, time::Duration,
 };
 
 pub struct NonBlockingCursor<T>(Cursor<T>);
@@ -317,7 +312,110 @@ fn port_writer_reset() {
 // =================================================================================================
 
 // =================================================================================================
-// Controller data port
+// Tests for individual ports
 // =================================================================================================
+
+const SOCKET_TOKEN: Token = Token(1);
+const WBUF_TOKEN: Token = Token(1);
+
+struct UdpTester<PortType: ServerUdpPort<MsgType>, MsgType: Message> {
+    poll: Poll,
+    port: PortType,
+    remote: UdpSocket, 
+    remote2: UdpSocket,
+    _phantom: PhantomData<MsgType>,
+}
+impl<PortType: ServerUdpPort<MsgType>, MsgType: Message> UdpTester<PortType, MsgType> {
+    fn new() -> Self {
+        let poll = Poll::new().unwrap();
+        let port = PortType::bind(
+            "test", 
+            SocketAddr::from_str("127.0.0.1:0").unwrap(),
+            &poll.registry(),
+            SOCKET_TOKEN,
+            WBUF_TOKEN,
+        ).unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        remote.connect(port.local_addr().unwrap()).unwrap();
+        remote2.connect(port.local_addr().unwrap()).unwrap();
+        assert_ne!(remote2.local_addr().unwrap().port(), remote.local_addr().unwrap().port());
+        return Self{
+            poll: poll,
+            port: port,
+            remote: remote,
+            remote2: remote2,
+            _phantom: PhantomData,
+        };
+    }
+}
+
+fn test_udp_read<PortType: ServerUdpPort<MsgType>, MsgType: Message>(msg: &MsgType){
+    let mut udp: UdpTester<PortType, MsgType> = UdpTester::new();
+    let mut msgbuf: VecDeque<u8> = VecDeque::new();
+    msg.encode(&mut msgbuf).unwrap();
+    let msg_data = msgbuf.make_contiguous();
+
+    // Ensure reading fails before connect is called
+    udp.remote.send("This is a test message".as_bytes()).unwrap();
+    let mut res = udp.port.read();
+    assert!(matches!(res, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+    // Ensure reading works after connect partial is called
+    udp.port.connect_partial(&udp.remote.local_addr().unwrap().ip());
+    udp.remote.send(&msg_data).unwrap();
+    res = udp.port.read();
+    assert!(matches!(res, Ok(m) if m == *msg));
+    udp.port.reset_read_state();
+
+    // Ensure reading works from other remote port numbers after partial connect
+    udp.remote2.send(&msg_data).unwrap();
+    res = udp.port.read();
+    assert!(matches!(res, Ok(m) if m == *msg));
+    udp.port.reset_read_state();
+    
+    // Ensure reading fails from other remote ips after partial connect
+    udp.port.disconnect();
+    udp.port.connect_partial(&IpAddr::from_str("123.123.123.123").unwrap());
+    udp.remote.send(&msg_data).unwrap();
+    res = udp.port.read();
+    assert!(matches!(res, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    udp.port.reset_read_state();
+
+    // Ensure reading works from correct remote after full connect
+    udp.port.disconnect();
+    udp.port.connect_full(&udp.remote.local_addr().unwrap());
+    udp.remote.send(&msg_data).unwrap();
+    res = udp.port.read();
+    assert!(matches!(res, Ok(m) if m == *msg));
+    udp.port.reset_read_state();
+
+    // Ensure reading fails from different ports (same ip) after full connect
+    udp.remote2.send(&msg_data).unwrap();
+    res = udp.port.read();
+    assert!(matches!(res, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    udp.port.reset_read_state();
+    
+    // Ensure reading fails from different ips after full connect
+    let mut wrong_addr_right_port = udp.remote.local_addr().unwrap();
+    wrong_addr_right_port.set_ip(IpAddr::from_str("123.123.123.123").unwrap());
+    udp.port.connect_full(&wrong_addr_right_port);
+    udp.remote.send(&msg_data).unwrap();
+    res = udp.port.read();
+    assert!(matches!(res, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    udp.port.reset_read_state();
+}
+
+// TODO: test write
+
+// TODO: test polling
+
+#[test]
+fn controller_port_read() {
+    let msgs = gen_controller_data();
+    test_udp_read::<ControllerPort, ControllerData>(&msgs[0]);
+}
+
+// TODO: TCP ports
 
 // =================================================================================================
